@@ -1,0 +1,223 @@
+'use strict';
+
+const {
+  appState,
+  runtimeHooks,
+  getSessionCache,
+  setSessionCache,
+  pruneSessionCachesLru
+} = require('../core/state');
+const { callLsRpc } = require('./rpc-client');
+const { computeTrajectoryStats } = require('../engines/trajectory-stats');
+
+function isCompactSlashStep(step) {
+  if (!step?.userInput?.items) return false;
+  for (const it of step.userInput.items) {
+    const cmdName = it?.item?.slashCommand?.info?.name || it?.slashCommand?.info?.name || '';
+    if (cmdName === 'compact') return true;
+  }
+  return false;
+}
+
+/** 判断当前缓存尾部是否包含未完成步骤或正在进行的 /compact 压缩 */
+function hasPendingOrCompactingSteps(steps = []) {
+  if (steps.length === 0) return false;
+  const start = Math.max(0, steps.length - 6);
+  let sawRecentCompactCmd = false;
+  let sawCheckpointDoneAfterCompact = false;
+
+  for (let i = start; i < steps.length; i++) {
+    const s = steps[i];
+    const st = s?.status || '';
+    if (
+      st &&
+      st !== 'CORTEX_STEP_STATUS_DONE' &&
+      st !== 'CORTEX_STEP_STATUS_ERROR' &&
+      st !== 'CORTEX_STEP_STATUS_CANCELED' &&
+      st !== 'CORTEX_STEP_STATUS_CANCELLED'
+    ) {
+      return true;
+    }
+    if (isCompactSlashStep(s)) {
+      sawRecentCompactCmd = true;
+      sawCheckpointDoneAfterCompact = false;
+    }
+    if (
+      sawRecentCompactCmd &&
+      (s?.type === 'CORTEX_STEP_TYPE_CHECKPOINT' || s?.checkpoint) &&
+      st === 'CORTEX_STEP_STATUS_DONE'
+    ) {
+      sawCheckpointDoneAfterCompact = true;
+    }
+  }
+  return sawRecentCompactCmd && !sawCheckpointDoneAfterCompact;
+}
+
+/** 构建会话数据轻量快照签名，用于快速判断增量拉取后是否发生实质数据变化 */
+function buildCascadeDataSignature(steps = [], gmList = []) {
+  const sLen = steps.length;
+  const gLen = gmList.length;
+  let tailStepPart = '';
+  const sStart = Math.max(0, sLen - 8);
+  for (let i = sStart; i < sLen; i++) {
+    const s = steps[i];
+    if (!s) continue;
+    const m = s.metadata;
+    const mu = m?.modelUsage;
+    tailStepPart += `|${i}:${s.status || ''}:${m?.completedAt || m?.finishedGeneratingAt || ''}:${mu?.outputTokens || ''}:${s.checkpoint?.sessionSummary?.length || 0}`;
+  }
+  let tailGmPart = '';
+  const gStart = Math.max(0, gLen - 3);
+  for (let i = gStart; i < gLen; i++) {
+    const cm = gmList[i]?.chatModel;
+    if (!cm) continue;
+    const u = cm.usage || {};
+    const ctx = cm.chatStartMetadata?.contextWindowMetadata;
+    tailGmPart += `|${i}:${u.inputTokens || 0}:${u.cacheReadTokens || 0}:${u.outputTokens || u.responseOutputTokens || 0}:${cm.timeToFirstToken || ''}:${cm.streamingDuration || ''}:${ctx?.estimatedTokensUsed || 0}`;
+  }
+  return `${sLen}#${gLen}${tailStepPart}${tailGmPart}`;
+}
+
+/**
+ * 增量同步指定会话的 Steps 与 GeneratorMetadata
+ * 性能优化：合并增量分页与尾部刷新游标，通过 Promise.all 并行发起，单次同步 RPC 请求数减半
+ */
+async function syncCascadeData(cascadeId, forceFull = false) {
+  if (!cascadeId) return null;
+
+  let cache = getSessionCache(cascadeId);
+  if (!cache || forceFull || cache.evictedRaw) {
+    const preservedComputed = !forceFull && cache?.computed ? cache.computed : null;
+    cache = {
+      cascadeId,
+      steps: [],
+      generatorMetadata: [],
+      computed: preservedComputed,
+      evictedRaw: false,
+      lastDataSig: '',
+      dataChanged: false,
+      fetching: false,
+      lastFetchAt: 0
+    };
+    setSessionCache(cascadeId, cache);
+  }
+
+  if (cache.fetching) return cache.computed;
+  cache.fetching = true;
+
+  try {
+    const prevGmCount = cache.generatorMetadata.length;
+    const prevTotalTokens = cache.computed?.totalTokens || 0;
+    const prevStatsSnap = cache.computed
+      ? {
+          calls: cache.computed.requestSteps?.length || 0,
+          uncachedInputTokens: cache.computed.uncachedInputTokens || 0,
+          cacheReadTokens: cache.computed.cacheReadTokens || 0,
+          cacheCreationTokens: cache.computed.cacheCreationTokens || 0,
+          outputTokens: cache.computed.outputTokens || 0,
+          thinkingTokens: (cache.computed.modelBreakdown || []).reduce((s, m) => s + (m.thinkingTokens || 0), 0)
+        }
+      : null;
+
+    // 重叠回看尾部 6 步与最后 2 条 GeneratorMetadata，单趟同时完成“刷新尾部状态 + 拉取新增项”
+    const stepStart = cache.steps.length > 0 ? Math.max(0, cache.steps.length - 6) : 0;
+    const gmStart = cache.generatorMetadata.length > 0 ? Math.max(0, cache.generatorMetadata.length - 2) : 0;
+
+    const [firstStepResp, firstGmResp] = await Promise.all([
+      callLsRpc('GetCascadeTrajectorySteps', {
+        cascadeId,
+        stepOffset: stepStart
+      }),
+      callLsRpc('GetCascadeTrajectoryGeneratorMetadata', {
+        cascadeId,
+        generatorMetadataOffset: gmStart
+      })
+    ]);
+
+    const firstSteps = firstStepResp?.steps || [];
+    if (firstSteps.length > 0 || stepStart === 0) {
+      cache.steps.splice(stepStart, cache.steps.length - stepStart, ...firstSteps);
+    }
+
+    // 若首次加载长会话单页返回 >= 50 条，继续向后拉齐剩余分页
+    if (firstSteps.length >= 50) {
+      let stepOffset = cache.steps.length;
+      for (let page = 0; page < 15; page++) {
+        const stepResp = await callLsRpc('GetCascadeTrajectorySteps', {
+          cascadeId,
+          stepOffset
+        });
+        const nextSteps = stepResp?.steps || [];
+        if (nextSteps.length === 0) break;
+        cache.steps.push(...nextSteps);
+        stepOffset += nextSteps.length;
+        if (nextSteps.length < 50) break;
+      }
+    }
+
+    const firstGm = firstGmResp?.generatorMetadata || [];
+    if (firstGm.length > 0 || gmStart === 0) {
+      cache.generatorMetadata.splice(gmStart, cache.generatorMetadata.length - gmStart, ...firstGm);
+    }
+
+    if (firstGm.length >= 50) {
+      let gmOffset = cache.generatorMetadata.length;
+      for (let page = 0; page < 10; page++) {
+        const gmResp = await callLsRpc('GetCascadeTrajectoryGeneratorMetadata', {
+          cascadeId,
+          generatorMetadataOffset: gmOffset
+        });
+        const nextGm = gmResp?.generatorMetadata || [];
+        if (nextGm.length === 0) break;
+        cache.generatorMetadata.push(...nextGm);
+        gmOffset += nextGm.length;
+        if (nextGm.length < 50) break;
+      }
+    }
+
+    cache.lastFetchAt = Date.now();
+    const nextSig = buildCascadeDataSignature(cache.steps, cache.generatorMetadata);
+    if (!forceFull && cache.computed && cache.lastDataSig === nextSig) {
+      cache.dataChanged = false;
+      return cache.computed;
+    }
+
+    cache.lastDataSig = nextSig;
+    cache.dataChanged = true;
+    cache.computed = computeTrajectoryStats(cache.steps, cache.generatorMetadata);
+    pruneSessionCachesLru();
+
+    // 若当前会话新增了模型调用或产生了新的 Token 消耗，精确记入当前登录账号的小时统计并通知配额刷新
+    const hasGrowth =
+      cache.generatorMetadata.length > prevGmCount || (cache.computed?.totalTokens || 0) > prevTotalTokens;
+    if (hasGrowth && prevStatsSnap && prevGmCount > 0 && typeof runtimeHooks.onLiveAccountTokenDelta === 'function') {
+      const nextThink = (cache.computed?.modelBreakdown || []).reduce((s, m) => s + (m.thinkingTokens || 0), 0);
+      const tokenDelta = {
+        calls: Math.max(0, (cache.computed?.requestSteps?.length || 0) - prevStatsSnap.calls),
+        uncachedInputTokens: Math.max(0, (cache.computed?.uncachedInputTokens || 0) - prevStatsSnap.uncachedInputTokens),
+        cacheReadTokens: Math.max(0, (cache.computed?.cacheReadTokens || 0) - prevStatsSnap.cacheReadTokens),
+        cacheCreationTokens: Math.max(0, (cache.computed?.cacheCreationTokens || 0) - prevStatsSnap.cacheCreationTokens),
+        outputTokens: Math.max(0, (cache.computed?.outputTokens || 0) - prevStatsSnap.outputTokens),
+        thinkingTokens: Math.max(0, nextThink - prevStatsSnap.thinkingTokens)
+      };
+      runtimeHooks.onLiveAccountTokenDelta(cascadeId, tokenDelta);
+    }
+    if (hasGrowth && typeof runtimeHooks.onQuotaStale === 'function') {
+      runtimeHooks.onQuotaStale();
+    }
+
+    return cache.computed;
+  } catch (err) {
+    console.debug('[HarnessStats] syncCascadeData error:', err.message);
+    return cache.computed;
+  } finally {
+    cache.fetching = false;
+  }
+}
+
+module.exports = {
+  isCompactSlashStep,
+  hasPendingOrCompactingSteps,
+  buildCascadeDataSignature,
+  syncCascadeData
+};

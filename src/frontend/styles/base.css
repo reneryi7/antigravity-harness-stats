@@ -1,0 +1,133 @@
+/* 底部四联胶囊容器：拉开与上方输入对话框的间距，收敛下方多余留白 */
+#agy-harness-bottom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  margin-top: 9px;
+  margin-bottom: 0;
+  padding: 0 8px 2px 8px;
+  box-sizing: border-box;
+  user-select: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  z-index: 20;
+}
+
+/* 当底栏胶囊挂载且可见时，精准收敛宿主输入区及其底部外层容器的冗余留白，使上下呼吸间距均衡对称 */
+[data-testid="agent-input-box"][data-agy-hs-bar-mounted="true"] {
+  padding-bottom: 2px !important;
+  margin-bottom: 0 !important;
+}
+
+[data-agy-hs-outer-compact="true"] {
+  padding-bottom: 8px !important;
+}
+
+/* 通用胶囊按钮样式（底部与每轮回复共用，明暗双主题自适应） */
+.agy-hs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, #8b949e);
+  background: color-mix(in srgb, var(--foreground, #8b949e) 4.5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 8.5%, transparent);
+  cursor: pointer;
+  transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+  white-space: nowrap;
+  outline: none;
+}
+
+.agy-hs-pill:hover,
+.agy-hs-pill.agy-hs-pill-active {
+  color: var(--foreground, #e6edf3);
+  background: color-mix(in srgb, var(--foreground, #8b949e) 9.5%, transparent);
+  border-color: color-mix(in srgb, var(--foreground, #8b949e) 16%, transparent);
+}
+
+.agy-hs-pill-warn {
+  color: #b45309 !important;
+  border-color: color-mix(in oklab, #f59e0b 32%, transparent) !important;
+  background: color-mix(in oklab, #f59e0b 9%, transparent) !important;
+}
+
+@media (prefers-color-scheme: dark) {
+  .agy-hs-pill-warn {
+    color: #fbbf24 !important;
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  .agy-hs-pill-warn {
+    color: light-dark(#b45309, #fbbf24) !important;
+  }
+}
+
+.agy-hs-pill-danger {
+  color: #dc2626 !important;
+  border-color: color-mix(in oklab, #ef4444 36%, transparent) !important;
+  background: color-mix(in oklab, #ef4444 9%, transparent) !important;
+}
+
+@media (prefers-color-scheme: dark) {
+  .agy-hs-pill-danger {
+    color: #f87171 !important;
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  .agy-hs-pill-danger {
+    color: light-dark(#dc2626, #f87171) !important;
+  }
+}
+
+.agy-hs-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  opacity: 0.88;
+}
+
+.agy-hs-ring {
+  transform: rotate(-90deg);
+}
+.agy-hs-ring-track {
+  opacity: 0.25;
+}
+.agy-hs-ring-fill {
+  transition: stroke-dashoffset 0.25s ease;
+}
+
+/* 每轮回复底部工具栏内的本轮用量胶囊组 */
+.agy-hs-turn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 当某轮尚未渲染原生底部工具栏时的独立兜底工具栏行 */
+.agy-hs-fallback-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 6px 8px 2px 8px;
+  margin-top: 4px;
+}
+
+.agy-hs-turn-time {
+  font-size: 11.5px;
+  color: var(--muted-foreground, #8b949e);
+  white-space: nowrap;
+  user-select: none;
+}

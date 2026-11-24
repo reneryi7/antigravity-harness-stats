@@ -1,0 +1,426 @@
+/* =====================================================================
+   全局汇总面板卡片、热力图、趋势图与洞察排行样式 (Summary Charts & Ranks)
+   ===================================================================== */
+.agy-hs-panel {
+  padding: 13px 15px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--foreground, #8b949e) 3.4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 8.5%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agy-hs-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agy-hs-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground, #e6edf3);
+}
+
+.agy-hs-panel-title svg {
+  width: 14px;
+  height: 14px;
+  color: #a855f7;
+}
+
+.agy-hs-panel-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--muted-foreground, #8b949e);
+}
+
+.agy-hs-pill-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--foreground, #8b949e) 5.5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 9%, transparent);
+  color: var(--secondary-foreground, var(--foreground, #cbd5e1));
+}
+
+/* 月度日历热力图 */
+.agy-hs-hm-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted-foreground, #8b949e);
+  text-align: center;
+}
+
+.agy-hs-hm-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.agy-hs-hm-cell {
+  position: relative;
+  min-height: 44px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 7.5%, transparent);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+  text-align: left;
+}
+
+.agy-hs-hm-cell.empty-pad {
+  background: transparent !important;
+  border-color: transparent !important;
+  cursor: default;
+  pointer-events: none;
+}
+
+.agy-hs-hm-cell:not(.empty-pad):hover,
+.agy-hs-hm-cell.selected {
+  transform: translateY(-1px);
+  border-color: rgba(192, 47, 233, 0.72);
+  box-shadow: 0 0 0 1px rgba(192, 47, 233, 0.3);
+}
+
+.agy-hs-hm-cell-date {
+  font-size: 10.5px;
+  color: var(--muted-foreground, #8b949e);
+  line-height: 1;
+}
+
+.agy-hs-hm-cell-val {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--foreground, #e6edf3);
+  line-height: 1.1;
+}
+
+/* 热力图 5 级强度色阶 */
+.agy-hs-hm-lvl-0 {
+  background: color-mix(in srgb, var(--foreground, #8b949e) 2.8%, transparent);
+}
+.agy-hs-hm-lvl-1 {
+  background: rgba(139, 92, 246, 0.16);
+  border-color: rgba(139, 92, 246, 0.24);
+}
+.agy-hs-hm-lvl-2 {
+  background: rgba(168, 85, 247, 0.30);
+  border-color: rgba(168, 85, 247, 0.38);
+}
+.agy-hs-hm-lvl-3 {
+  background: rgba(192, 47, 233, 0.48);
+  border-color: rgba(192, 47, 233, 0.58);
+}
+.agy-hs-hm-lvl-4 {
+  background: linear-gradient(135deg, rgba(192, 47, 233, 0.76), rgba(59, 130, 246, 0.76));
+  border-color: rgba(232, 121, 249, 0.75);
+}
+.agy-hs-hm-lvl-3 .agy-hs-hm-cell-date,
+.agy-hs-hm-lvl-4 .agy-hs-hm-cell-date,
+.agy-hs-hm-lvl-4 .agy-hs-hm-cell-val {
+  color: #ffffff;
+}
+
+/* 超 45 天自选区间切换为紧凑周列方块视图 */
+.agy-hs-hm-compact-scroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.agy-hs-hm-compact-grid {
+  display: grid;
+  grid-template-rows: repeat(7, 13px);
+  grid-auto-flow: column;
+  grid-auto-columns: 13px;
+  gap: 3px;
+  width: max-content;
+}
+
+.agy-hs-hm-sq {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 8%, transparent);
+  cursor: pointer;
+}
+
+.agy-hs-hm-sq.selected {
+  outline: 1.5px solid #d946ef;
+  outline-offset: 0.5px;
+}
+
+.agy-hs-hm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted-foreground, #8b949e);
+}
+
+.agy-hs-hm-legend-box {
+  width: 11px;
+  height: 11px;
+  border-radius: 2.5px;
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 10%, transparent);
+}
+
+.agy-hs-hm-inspector {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--foreground, #8b949e) 4.2%, transparent);
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 8%, transparent);
+  font-size: 12px;
+}
+
+/* 流量趋势柱状图 */
+.agy-hs-chart-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 92px;
+  padding: 4px 2px 0 2px;
+}
+
+.agy-hs-chart-col {
+  flex: 1;
+  min-width: 4px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  cursor: default;
+  position: relative;
+}
+
+.agy-hs-chart-bar-wrap {
+  width: 100%;
+  max-width: 24px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  border-radius: 4px 4px 2px 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--foreground, #8b949e) 3%, transparent);
+}
+
+.agy-hs-chart-col:hover .agy-hs-chart-bar-wrap {
+  background: color-mix(in oklab, var(--foreground, #8b949e) 8%, transparent);
+}
+
+.agy-hs-chart-col-peak .agy-hs-chart-bar-wrap {
+  box-shadow: 0 0 0 1px rgba(192, 47, 233, 0.35);
+}
+
+.agy-hs-chart-empty {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--muted-foreground, #8b949e);
+}
+
+.agy-hs-chart-seg-active {
+  width: 100%;
+  background: linear-gradient(180deg, #c02fe9, #6366f1);
+}
+
+.agy-hs-chart-seg-cache {
+  width: 100%;
+  background: rgba(59, 130, 246, 0.62);
+}
+
+.agy-hs-chart-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--muted-foreground, #8b949e);
+  padding-top: 4px;
+}
+
+/* 模型用量与性能面板（宽敞清晰布局，100% 精确遥测指标） */
+.agy-hs-models-panel {
+  padding: 15px 17px;
+  gap: 12px;
+}
+
+/* 模型明细卡片网格 */
+.agy-hs-m-model-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px;
+}
+
+@media (max-width: 820px) {
+  .agy-hs-m-model-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.agy-hs-m-model-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--foreground, #8b949e) 4%, transparent);
+  border: 1px solid color-mix(in oklab, var(--foreground, #8b949e) 9%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 7.5px;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.agy-hs-m-model-card:hover {
+  background: color-mix(in oklab, var(--foreground, #8b949e) 6.2%, transparent);
+  border-color: color-mix(in oklab, var(--foreground, #8b949e) 16%, transparent);
+}
+
+.agy-hs-m-model-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px dashed color-mix(in oklab, var(--foreground, #8b949e) 10%, transparent);
+  font-size: 11.5px;
+  color: var(--muted-foreground, #8b949e);
+}
+
+.agy-hs-m-model-metrics strong {
+  color: var(--foreground, #e6edf3);
+  font-weight: 600;
+}
+
+/* 底部双列扩展洞察面板：主/子代理协同结构 + 工作区/会话 Top 榜 */
+.agy-hs-insights-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 820px) {
+  .agy-hs-insights-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.agy-hs-insight-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--foreground, #8b949e) 3.2%, transparent);
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 7%, transparent);
+}
+
+.agy-hs-rank-row {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6.5px 9px;
+  border-radius: 7px;
+  background: color-mix(in oklab, var(--foreground, #8b949e) 3.2%, transparent);
+  border: 1px solid color-mix(in oklab, var(--foreground, #8b949e) 6%, transparent);
+  font-size: 11.5px;
+  transition: border-color 0.14s ease;
+}
+
+.agy-hs-rank-row:hover {
+  border-color: color-mix(in oklab, var(--foreground, #8b949e) 14%, transparent);
+}
+
+.agy-hs-rank-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+  opacity: 0.1;
+}
+
+.agy-hs-rank-bg-blue {
+  background: linear-gradient(90deg, #3b82f6, transparent);
+}
+
+.agy-hs-rank-bg-purple {
+  background: linear-gradient(90deg, #a855f7, transparent);
+}
+
+.agy-hs-rank-left {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agy-hs-rank-meta {
+  font-size: 10.5px;
+  color: var(--muted-foreground, #8b949e);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.agy-hs-rank-val {
+  position: relative;
+  z-index: 1;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.agy-hs-rank-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--foreground, #e6edf3);
+}
+
+.agy-hs-role-badge {
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+
+.agy-hs-role-sub {
+  color: #a855f7;
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(168, 85, 247, 0.28);
+}
+
+.agy-hs-role-main {
+  color: #3b82f6;
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(59, 130, 246, 0.28);
+}

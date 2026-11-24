@@ -1,0 +1,17 @@
+node_modules/
+dist/
+release/
+*.zip
+*.log
+*.asar
+*.backup
+*.lock
+junction_target.txt
+source_dir.txt
+patched_state.txt
+guardian_state.txt
+verified_cdp.txt
+ag_install_dir.txt
+version.txt
+.DS_Store
+Thumbs.db

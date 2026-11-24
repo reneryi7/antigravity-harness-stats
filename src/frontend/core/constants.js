@@ -1,0 +1,52 @@
+'use strict';
+
+/* global __AGY_HS_BUILD_VERSION__ */
+const EXT_VERSION =
+  typeof __AGY_HS_BUILD_VERSION__ === 'string' && __AGY_HS_BUILD_VERSION__
+    ? __AGY_HS_BUILD_VERSION__
+    : '1.4.0';
+
+const GLOBAL_CACHE_STORAGE_KEY = 'agy_hs_global_usage_index_v2';
+const DB_STAT_CACHE_STORAGE_KEY = 'agy_hs_db_stat_cache_v1';
+const USER_SETTINGS_STORAGE_KEY = 'agy_hs_user_settings_v1';
+const SHARED_QUOTA_STORAGE_KEY = 'agy_hs_shared_quota_v1';
+const ACCOUNT_USAGE_STORAGE_KEY = 'agy_hs_account_usage_v1';
+
+const STYLE_ID = 'agy-harness-stats-styles';
+const BOTTOM_BAR_ID = 'agy-harness-bottom-bar';
+const POPOVER_ID = 'agy-harness-popover';
+const TOP_BTN_ID = 'agy-hs-global-summary-btn';
+const SUMMARY_BACKDROP_ID = 'agy-hs-summary-backdrop';
+const SUMMARY_MODAL_ID = 'agy-hs-summary-modal';
+
+/** 内存中最多保留完整原始 steps 数组的会话数量（LRU 超限自动释放大数组防内存膨胀） */
+const MAX_FULL_SESSION_CACHES = 8;
+
+/** 默认用户可配置项（面向所有开源用户开箱即用，不含任何个人本地耦合） */
+const DEFAULT_USER_SETTINGS = Object.freeze({
+  defaultSummaryPreset: '24h', // '24h' | '7d' | '30d'
+  quotaWarnThreshold: 20,      // 10 | 15 | 20 | 30 (%)
+  showTopSummaryBtn: true,     // 顶栏「用量汇总」入口按钮
+  showQuotaPill: true,         // 底栏第 1 胶囊：实时账号额度 (5h / 周额度)
+  showSessionPill: true,       // 底栏第 2 胶囊：会话统计
+  showTokenPill: true,         // 底栏第 3 胶囊：Token 用量
+  showContextPill: true,       // 底栏第 4 胶囊：上下文已用
+  showTurnBadges: true         // 每轮 AI 回复底部用量与时间徽标
+});
+
+module.exports = {
+  EXT_VERSION,
+  GLOBAL_CACHE_STORAGE_KEY,
+  DB_STAT_CACHE_STORAGE_KEY,
+  USER_SETTINGS_STORAGE_KEY,
+  SHARED_QUOTA_STORAGE_KEY,
+  ACCOUNT_USAGE_STORAGE_KEY,
+  STYLE_ID,
+  BOTTOM_BAR_ID,
+  POPOVER_ID,
+  TOP_BTN_ID,
+  SUMMARY_BACKDROP_ID,
+  SUMMARY_MODAL_ID,
+  MAX_FULL_SESSION_CACHES,
+  DEFAULT_USER_SETTINGS
+};

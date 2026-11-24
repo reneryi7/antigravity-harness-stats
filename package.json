@@ -1,0 +1,31 @@
+{
+  "name": "antigravity-harness-stats",
+  "version": "1.4.0",
+  "description": "DeepSeek Harness 风格的 Google Antigravity 实时账号额度 (5h / 周额度)、会话统计、Token 用量监控与 24h 全局汇总扩展（零外部依赖一键安装、全场景启动与更新自愈、双主题自适应、可视化设置）",
+  "main": "src/harness-stats.js",
+  "scripts": {
+    "build": "node scripts/build/bundle-compiler.js",
+    "install-ext": "node scripts/cli/install.js",
+    "uninstall-ext": "node scripts/cli/uninstall.js",
+    "doctor": "node scripts/cli/doctor.js",
+    "doctor:fix": "node scripts/cli/doctor.js --fix",
+    "verify": "node scripts/cli/verify-api.js",
+    "pack-release": "node scripts/build/release-packer.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/reneryi7/antigravity-harness-stats.git"
+  },
+  "keywords": [
+    "antigravity",
+    "google-antigravity",
+    "deepseek-harness",
+    "gemini-quota",
+    "token-usage",
+    "telemetry",
+    "context-window",
+    "auto-heal"
+  ],
+  "author": "reneryi7",
+  "license": "MIT"
+}

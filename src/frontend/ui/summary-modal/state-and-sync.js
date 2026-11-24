@@ -1,0 +1,125 @@
+'use strict';
+
+const { SUMMARY_BACKDROP_ID, SUMMARY_MODAL_ID } = require('../../core/constants');
+const { appState, runtimeHooks } = require('../../core/state');
+const { syncGlobalUsageData } = require('../../engines/global-usage');
+
+/** 根据当前选中的时间模式计算精确起止毫秒时间戳（默认 24h） */
+function getActiveRangeBounds() {
+  const summaryState = appState.summaryState;
+  const now = Date.now();
+  const todayStart = new Date(now);
+  todayStart.setHours(0, 0, 0, 0);
+
+  let startMs;
+  let endMs = now;
+  let presetLabel = '最近 24h';
+
+  if (summaryState.preset === '24h') {
+    startMs = now - 24 * 3600000;
+    presetLabel = '最近 24h';
+  } else if (summaryState.preset === '7d') {
+    startMs = todayStart.getTime() - 6 * 86400000;
+    presetLabel = '最近一周';
+  } else if (summaryState.preset === 'custom') {
+    const rawA = Number(summaryState.customStartMs) || now - 7 * 86400000;
+    const rawB = Number(summaryState.customEndMs) || now;
+    startMs = Math.min(rawA, rawB);
+    endMs = Math.max(rawA, rawB);
+    presetLabel = '自选区间';
+  } else {
+    startMs = todayStart.getTime() - 29 * 86400000;
+    presetLabel = '最近一个月';
+  }
+
+  const spanDays = Math.max(1, Math.ceil((endMs - startMs) / 86400000));
+  return { startMs, endMs, presetLabel, spanDays };
+}
+
+/** 更新头部同步状态徽标 */
+function updateSummarySyncBadgeOnly() {
+  const summaryState = appState.summaryState;
+  const badge = document.getElementById('agy-hs-m-sync-badge');
+  if (!badge) return;
+  if (summaryState.syncing) {
+    const prog = summaryState.syncProgress;
+    const text =
+      prog && prog.total > 0 ? `正在增量同步 ${prog.done}/${prog.total}...` : '正在快速校验会话...';
+    badge.textContent = text;
+    badge.style.display = 'inline-flex';
+  } else if (summaryState.syncError) {
+    badge.textContent = `同步提示: ${summaryState.syncError}`;
+    badge.style.display = 'inline-flex';
+  } else if (summaryState.lastSyncedAt > 0) {
+    badge.textContent = `已索引 ${summaryState.totalDiscovered || 0} 个会话`;
+    badge.style.display = 'inline-flex';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+/** 触发跨会话全局索引极速同步（纯粹历史统计，已剥离重复配额请求） */
+async function triggerSummarySync(forceRefresh = false) {
+  const summaryState = appState.summaryState;
+  const bounds = getActiveRangeBounds();
+  summaryState.syncing = true;
+  summaryState.syncError = '';
+  summaryState.syncProgress = null;
+  updateSummarySyncBadgeOnly();
+  const refreshBtn = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="refresh"] svg`);
+  if (refreshBtn) refreshBtn.classList.add('agy-hs-spin');
+
+  try {
+    const res = await syncGlobalUsageData({
+      rangeStartMs: bounds.startMs,
+      rangeEndMs: bounds.endMs,
+      forceRefresh,
+      onProgress: (prog) => {
+        summaryState.syncProgress = prog;
+        updateSummarySyncBadgeOnly();
+      }
+    });
+    summaryState.totalDiscovered = res?.totalDiscovered || 0;
+    summaryState.lastSyncedAt = Date.now();
+    // 仅当真正同步到了新会话数据或强制刷新时才重绘主体，否则仅更新顶部徽标防闪烁！
+    if (
+      summaryState.open &&
+      summaryState.activeTab === 'dashboard' &&
+      (forceRefresh || (res?.syncedCount || 0) > 0) &&
+      typeof runtimeHooks.renderSummaryModalContent === 'function'
+    ) {
+      runtimeHooks.renderSummaryModalContent();
+    } else {
+      updateSummarySyncBadgeOnly();
+    }
+  } catch (err) {
+    summaryState.syncError = err?.message || '请求失败';
+    updateSummarySyncBadgeOnly();
+  } finally {
+    summaryState.syncing = false;
+    const iconNow = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="refresh"] svg`);
+    if (iconNow) iconNow.classList.remove('agy-hs-spin');
+    updateSummarySyncBadgeOnly();
+  }
+}
+
+function disposeSummaryModalTimers() {
+  const summaryState = appState.summaryState;
+  if (summaryState.copyTimer) {
+    clearTimeout(summaryState.copyTimer);
+    summaryState.copyTimer = null;
+  }
+  if (summaryState.closeTimer) {
+    clearTimeout(summaryState.closeTimer);
+    summaryState.closeTimer = null;
+  }
+}
+
+module.exports = {
+  SUMMARY_BACKDROP_ID,
+  SUMMARY_MODAL_ID,
+  getActiveRangeBounds,
+  updateSummarySyncBadgeOnly,
+  triggerSummarySync,
+  disposeSummaryModalTimers
+};
