@@ -514,7 +514,9 @@ function ensureSummaryModal() {
       const bodyEl = document.getElementById('agy-hs-m-body');
       if (bodyEl) bodyEl.scrollTop = 0;
       if (summaryState.activeTab === 'dashboard') {
-        triggerSummarySync(false);
+        const shouldForce = !!summaryState.forceNextSync;
+        summaryState.forceNextSync = false;
+        triggerSummarySync(shouldForce);
       }
     } else if (action === 'refresh') {
       triggerSummarySync(true);
@@ -526,7 +528,19 @@ function ensureSummaryModal() {
       clearGlobalIndexCache();
       summaryState.lastSyncedAt = 0;
       summaryState.totalDiscovered = 0;
+      summaryState.forceNextSync = true;
       renderSummaryModalContent();
+      const clearBtn = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="clear-cache"]`);
+      if (clearBtn) {
+        clearBtn.textContent = '✓ 已清空，返回看板重建';
+        clearBtn.disabled = true;
+        setTimeout(() => {
+          if (clearBtn.isConnected) {
+            clearBtn.textContent = '重建统计缓存';
+            clearBtn.disabled = false;
+          }
+        }, 1800);
+      }
     } else if (action === 'reset-settings') {
       summaryState.preset = '24h';
       resetSettings();

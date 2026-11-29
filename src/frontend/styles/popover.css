@@ -3,6 +3,8 @@
   position: fixed;
   z-index: 999999;
   width: 356px;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
   padding: 13px 15px;
   border-radius: 12px;
   background: color-mix(in srgb, var(--popover, var(--background, #16181d)) 96%, var(--foreground, #ffffff) 4%);
@@ -759,4 +761,16 @@
 }
 .agy-hs-q-bg-danger {
   background: linear-gradient(90deg, #ef4444, #f87171);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #agy-harness-popover,
+  .agy-hs-adv-drawer,
+  .agy-hs-adv-btn,
+  .agy-hs-adv-icon,
+  .agy-hs-ctx-seg,
+  .agy-hs-qpop-fill,
+  .agy-hs-qpop-usage-fill {
+    transition: none !important;
+  }
 }

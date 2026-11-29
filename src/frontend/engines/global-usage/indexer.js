@@ -45,7 +45,8 @@ function cleanWorkspaceDisplayName(rawName, uriFallback = '') {
 async function discoverAllConversations(options = {}) {
   const { forceRefresh = false, rangeStartMs = Date.now() - 24 * 3600000 } = options;
   const discoverConvsCache = appState.discoverConvsCache;
-  const activeCascadeId = appState.activeCascadeId;
+  const activeIdSet = new Set(appState.visibleCascadeIds);
+  if (appState.activeCascadeId) activeIdSet.add(appState.activeCascadeId);
   const spanMs = Math.max(0, Date.now() - rangeStartMs);
   const needDeepFsScan = forceRefresh || spanMs > 8 * 86400000;
 
@@ -55,9 +56,11 @@ async function discoverAllConversations(options = {}) {
     Date.now() - discoverConvsCache.fetchedAt < 45000 &&
     (!needDeepFsScan || !discoverConvsCache.fastMode)
   ) {
-    if (activeCascadeId) {
-      const activeItem = discoverConvsCache.list.find((c) => c.id === activeCascadeId);
-      if (activeItem) activeItem.modTimeMs = Date.now();
+    if (activeIdSet.size > 0) {
+      const nowTouch = Date.now();
+      for (const item of discoverConvsCache.list) {
+        if (activeIdSet.has(item.id)) item.modTimeMs = nowTouch;
+      }
     }
     return discoverConvsCache.list;
   }
@@ -178,17 +181,18 @@ async function discoverAllConversations(options = {}) {
     ...metaMap.keys(),
     ...statMap.keys(),
     ...Object.keys(indexCacheConvs),
-    ...appState.sessionCaches.keys()
+    ...appState.sessionCaches.keys(),
+    ...activeIdSet
   ]);
-  if (activeCascadeId) allIds.add(activeCascadeId);
 
   const list = [];
   for (const id of allIds) {
+    appState.knownConversationIds.add(id);
     const meta = metaMap.get(id);
     const st = statMap.get(id) || (dbStatCache[id] ? { modTimeMs: dbStatCache[id].m, sizeBytes: dbStatCache[id].s } : null);
     const prevIdx = indexCacheConvs[id];
     let modTimeMs = Math.max(st?.modTimeMs || 0, meta?.modTimeMs || 0, prevIdx?.m || 0);
-    if (id === activeCascadeId) {
+    if (activeIdSet.has(id)) {
       const liveCache = appState.sessionCaches.get(id);
       modTimeMs = Math.max(modTimeMs, liveCache?.lastFetchAt || Date.now());
     }
@@ -459,10 +463,21 @@ async function indexSingleConversation(convInfo) {
 
   const buckets = buildHourlyBucketsFromGmList(gmList, estimateTimestampMs);
   const existingEntry = loadGlobalIndexCache().convs?.[id];
+  const isCurrentlyActive = id === activeCascadeId || appState.visibleCascadeIds.has(id);
   const resolvedAcct =
-    id === activeCascadeId && appState.activeAccountId
+    isCurrentlyActive && appState.activeAccountId
       ? appState.activeAccountId
       : existingEntry?.acct || '';
+
+  // 顺带同步到面板元数据缓存，帮助分屏/子代理零额外请求识别身份
+  appState.conversationMetaCache.set(id, {
+    title,
+    workspaceName,
+    isSubagent: Boolean(isSubagent),
+    subagentRole: subRole,
+    parentConversationId: md.parentConversationId || '',
+    fetchedAt: Date.now()
+  });
 
   return {
     m: convInfo.modTimeMs,
@@ -489,7 +504,8 @@ async function syncGlobalUsageData({
   if (appState.globalSyncInFlight) return appState.globalSyncInFlight;
 
   appState.globalSyncInFlight = (async () => {
-    const activeCascadeId = appState.activeCascadeId;
+    const activeIdSet = new Set(appState.visibleCascadeIds);
+    if (appState.activeCascadeId) activeIdSet.add(appState.activeCascadeId);
     const cache = loadGlobalIndexCache();
     const convList = await discoverAllConversations({
       forceRefresh,
@@ -502,11 +518,12 @@ async function syncGlobalUsageData({
 
     for (const conv of convList) {
       const existing = cache.convs[conv.id];
-      const inTargetWindow = conv.modTimeMs >= lookbackFloorMs || conv.id === activeCascadeId;
+      const isVisibleActive = activeIdSet.has(conv.id);
+      const inTargetWindow = conv.modTimeMs >= lookbackFloorMs || isVisibleActive;
       if (!inTargetWindow) continue;
 
       const isActiveStale =
-        conv.id === activeCascadeId && (!existing || Date.now() - (existing.syncedAt || 0) > 5000);
+        isVisibleActive && (!existing || Date.now() - (existing.syncedAt || 0) > 5000);
       const isMetaChanged =
         !existing ||
         existing.m !== conv.modTimeMs ||

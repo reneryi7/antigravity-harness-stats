@@ -7,7 +7,7 @@ const { ICONS } = require('../core/icons');
 
 let lastTopBtnEl = null;
 let lastTopBtnCheckAt = 0;
-let lastTopBtnWinWidth = 0;
+let lastTopBtnGeomSig = '';
 
 /** 判断元素是否实际可见且可交互 */
 function isVisibleDomRect(el) {
@@ -197,12 +197,18 @@ function mountOrUpdateTopSummaryButton(forceGeometry = false) {
 
   const summaryState = appState.summaryState;
   const now = Date.now();
+  const toolbarCount = document.querySelectorAll('[data-testid="pane-titlebar-toolbar"]').length;
+  const hostContainerWidth = Math.round(
+    lastTopBtnEl?.closest?.('[data-main-content-header="true"]')?.getBoundingClientRect?.().width || 0
+  );
+  const geomSig = `${window.innerWidth}:${toolbarCount}:${hostContainerWidth}`;
+
   if (
     !forceGeometry &&
     lastTopBtnEl &&
     lastTopBtnEl.isConnected &&
     lastTopBtnEl.parentElement &&
-    window.innerWidth === lastTopBtnWinWidth &&
+    geomSig === lastTopBtnGeomSig &&
     now - lastTopBtnCheckAt < 3500
   ) {
     lastTopBtnEl.classList.toggle('agy-hs-top-btn-active', !!summaryState.open);
@@ -211,7 +217,7 @@ function mountOrUpdateTopSummaryButton(forceGeometry = false) {
   }
 
   lastTopBtnCheckAt = now;
-  lastTopBtnWinWidth = window.innerWidth;
+  lastTopBtnGeomSig = geomSig;
 
   const rightCluster = findRightFloatingCluster();
   const wcoInset = syncWindowControlsOverlayClearance(rightCluster);
@@ -280,12 +286,16 @@ function mountOrUpdateTopSummaryButton(forceGeometry = false) {
     target.parent.insertBefore(btn, expectedNext);
   }
   lastTopBtnEl = btn;
+  const finalContainerWidth = Math.round(
+    btn.closest?.('[data-main-content-header="true"]')?.getBoundingClientRect?.().width || 0
+  );
+  lastTopBtnGeomSig = `${window.innerWidth}:${toolbarCount}:${finalContainerWidth}`;
 }
 
 function resetTopButtonCache() {
   lastTopBtnEl = null;
   lastTopBtnCheckAt = 0;
-  lastTopBtnWinWidth = 0;
+  lastTopBtnGeomSig = '';
 }
 
 module.exports = {

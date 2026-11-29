@@ -1,4 +1,15 @@
-/* 底部四联胶囊容器：拉开与上方输入对话框的间距，收敛下方多余留白 */
+/* 底部胶囊栏外层容器查询宿主（支持多分屏窄栏无 JS 回流自适应） */
+.agy-hs-bottom-bar-host {
+  display: block;
+  width: 100%;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  container-type: inline-size;
+  container-name: agy-hs-bar;
+}
+
+/* 底部多实例四联胶囊栏：拉开与上方输入对话框的间距，收敛下方多余留白 */
+.agy-hs-bottom-bar,
 #agy-harness-bottom-bar {
   display: flex;
   align-items: center;
@@ -14,6 +25,14 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
   font-variant-numeric: tabular-nums;
   z-index: 20;
+}
+
+/* 兜底模式：当极少数只读面板不含输入框时，停靠于面板底部的轻量状态条 */
+.agy-hs-bottom-bar.agy-hs-bottom-bar-docked {
+  margin-top: 0;
+  padding: 7px 10px 8px 10px;
+  border-top: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 9%, transparent);
+  background: color-mix(in srgb, var(--background, #0D1117) 96%, var(--foreground, #ffffff) 4%);
 }
 
 /* 当底栏胶囊挂载且可见时，精准收敛宿主输入区及其底部外层容器的冗余留白，使上下呼吸间距均衡对称 */
@@ -45,6 +64,40 @@
   transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
   white-space: nowrap;
   outline: none;
+}
+
+.agy-hs-pill-short {
+  display: none;
+}
+
+/* 分屏窄栏容器查询自适应（无需 JS 测量，拖曳分屏分隔线即时响应） */
+@container agy-hs-bar (max-width: 520px) {
+  .agy-hs-bottom-bar {
+    gap: 5px;
+    padding: 0 4px 2px 4px;
+  }
+  .agy-hs-bottom-bar .agy-hs-pill {
+    padding: 0 7px;
+    font-size: 11px;
+    gap: 4px;
+  }
+}
+
+@container agy-hs-bar (max-width: 410px) {
+  .agy-hs-bottom-bar {
+    gap: 4px;
+  }
+  .agy-hs-bottom-bar .agy-hs-pill {
+    padding: 0 6px;
+    height: 21px;
+    font-size: 10.5px;
+  }
+  .agy-hs-bottom-bar .agy-hs-pill-verbose {
+    display: none;
+  }
+  .agy-hs-bottom-bar .agy-hs-pill-short {
+    display: inline;
+  }
 }
 
 .agy-hs-pill:hover,
@@ -130,4 +183,11 @@
   color: var(--muted-foreground, #8b949e);
   white-space: nowrap;
   user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agy-hs-pill,
+  .agy-hs-ring-fill {
+    transition: none !important;
+  }
 }

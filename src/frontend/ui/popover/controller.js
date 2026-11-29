@@ -29,7 +29,19 @@ let lastPointerY = -1;
 let isPointerDownInPopover = false;
 let pointerMoveRaf = null;
 let pointerMoveBound = false;
+let scrollTrackRaf = null;
+let scrollTrackBound = false;
 let quotaCountdownTimer = null;
+
+function resolveAnchorCascadeId(anchorEl) {
+  return (
+    anchorEl?._hsCascadeId ||
+    anchorEl?.dataset?.hsCascadeId ||
+    detectCascadeIdFromUrl() ||
+    appState.activeCascadeId ||
+    null
+  );
+}
 
 function getPopoverElement() {
   return popoverEl;
@@ -69,21 +81,58 @@ function startQuotaCountdownTicker() {
   }, 1000);
 }
 
-/** 仅在浮层打开期间动态挂载 pointermove 监听，平时 0 鼠标移动监听开销 */
+/** 仅在浮层打开期间动态挂载 pointermove 与 scroll 捕获监听，平时 0 开销 */
 function bindPointerMoveIfNeeded() {
-  if (pointerMoveBound || typeof window === 'undefined') return;
-  pointerMoveBound = true;
-  window.addEventListener('pointermove', onWinPointerMove, { passive: true });
+  if (typeof window === 'undefined') return;
+  if (!pointerMoveBound) {
+    pointerMoveBound = true;
+    window.addEventListener('pointermove', onWinPointerMove, { passive: true });
+  }
+  if (!scrollTrackBound) {
+    scrollTrackBound = true;
+    window.addEventListener('scroll', onWinScrollCapture, { capture: true, passive: true });
+  }
 }
 
 function unbindPointerMoveIfNeeded() {
-  if (!pointerMoveBound || typeof window === 'undefined') return;
-  pointerMoveBound = false;
-  window.removeEventListener('pointermove', onWinPointerMove);
-  if (pointerMoveRaf) {
-    cancelAnimationFrame(pointerMoveRaf);
-    pointerMoveRaf = null;
+  if (typeof window === 'undefined') return;
+  if (pointerMoveBound) {
+    pointerMoveBound = false;
+    window.removeEventListener('pointermove', onWinPointerMove);
+    if (pointerMoveRaf) {
+      cancelAnimationFrame(pointerMoveRaf);
+      pointerMoveRaf = null;
+    }
   }
+  if (scrollTrackBound) {
+    scrollTrackBound = false;
+    window.removeEventListener('scroll', onWinScrollCapture, true);
+    if (scrollTrackRaf) {
+      cancelAnimationFrame(scrollTrackRaf);
+      scrollTrackRaf = null;
+    }
+  }
+}
+
+function onWinScrollCapture(e) {
+  if (!popoverEl || popoverEl.style.display !== 'block' || !activeAnchorEl) return;
+  if (e?.target && popoverEl.contains(e.target)) return;
+  if (scrollTrackRaf) return;
+  scrollTrackRaf = requestAnimationFrame(() => {
+    scrollTrackRaf = null;
+    if (!popoverEl || popoverEl.style.display !== 'block') return;
+    if (!activeAnchorEl || !activeAnchorEl.isConnected) {
+      hidePopoverImmediate();
+      return;
+    }
+    const r = activeAnchorEl.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || r.bottom < 0 || r.top > window.innerHeight) {
+      hidePopoverImmediate();
+      return;
+    }
+    positionPopoverRelativeToAnchor(popoverEl, activeAnchorEl);
+    refreshPopoverGeometryCache();
+  });
 }
 
 /** 刷新并缓存当前激活弹窗与锚点按钮的几何边界 */
@@ -288,7 +337,7 @@ function ensurePopover() {
       }
 
       const listEl = drawer.querySelector('.agy-hs-scroll-list');
-      const cid = detectCascadeIdFromUrl() || appState.activeCascadeId;
+      const cid = resolveAnchorCascadeId(activeAnchorEl);
       const curStats = cid ? appState.sessionCaches.get(cid)?.computed : null;
 
       if (isOpen && listEl && curStats) {
@@ -359,6 +408,7 @@ function showPopover(anchorEl, htmlContent, panelKey = '') {
 
   if (activeAnchorEl && activeAnchorEl !== anchorEl) {
     activeAnchorEl.classList.remove('agy-hs-pill-active');
+    activeAnchorEl.setAttribute('aria-expanded', 'false');
   }
 
   appState.advancedExpanded.quota = false;
@@ -367,6 +417,7 @@ function showPopover(anchorEl, htmlContent, panelKey = '') {
 
   activeAnchorEl = anchorEl;
   anchorEl.classList.add('agy-hs-pill-active');
+  anchorEl.setAttribute('aria-expanded', 'true');
 
   const resolvedKey = panelKey || anchorEl.dataset.hsKey || '';
   pop._lastStatsSig = '';
@@ -407,6 +458,7 @@ function hidePopoverImmediate() {
   appState.advancedExpanded.token = false;
   if (activeAnchorEl) {
     activeAnchorEl.classList.remove('agy-hs-pill-active');
+    activeAnchorEl.setAttribute('aria-expanded', 'false');
     activeAnchorEl = null;
   }
   if (popoverEl) {
@@ -437,6 +489,7 @@ function createPillButton(key) {
   btn.type = 'button';
   btn.className = 'agy-hs-pill notranslate';
   btn.setAttribute('translate', 'no');
+  btn.setAttribute('aria-expanded', 'false');
   btn.dataset.hsKey = key;
 
   const openForBtn = () => {
@@ -451,9 +504,9 @@ function createPillButton(key) {
         fetchOfficialQuotaSummary(true);
       }
     } else if (key === 'context') {
-      const cid = detectCascadeIdFromUrl() || appState.activeCascadeId;
+      const cid = resolveAnchorCascadeId(btn);
       const cache = cid ? appState.sessionCaches.get(cid) : null;
-      if (!cache || Date.now() - cache.lastFetchAt > 1500) {
+      if (cid && (!cache || Date.now() - cache.lastFetchAt > 1500)) {
         triggerSync(cid, 30);
       }
     }
@@ -516,7 +569,7 @@ function createPillButton(key) {
       });
       return;
     }
-    const cid = detectCascadeIdFromUrl() || appState.activeCascadeId;
+    const cid = resolveAnchorCascadeId(btn);
     if (cid) triggerSync(cid, 20);
     openForBtn();
   });

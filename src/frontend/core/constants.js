@@ -4,7 +4,7 @@
 const EXT_VERSION =
   typeof __AGY_HS_BUILD_VERSION__ === 'string' && __AGY_HS_BUILD_VERSION__
     ? __AGY_HS_BUILD_VERSION__
-    : '1.4.0';
+    : '1.5.0';
 
 const GLOBAL_CACHE_STORAGE_KEY = 'agy_hs_global_usage_index_v2';
 const DB_STAT_CACHE_STORAGE_KEY = 'agy_hs_db_stat_cache_v1';
@@ -14,6 +14,8 @@ const ACCOUNT_USAGE_STORAGE_KEY = 'agy_hs_account_usage_v1';
 
 const STYLE_ID = 'agy-harness-stats-styles';
 const BOTTOM_BAR_ID = 'agy-harness-bottom-bar';
+const BOTTOM_BAR_CLASS = 'agy-hs-bottom-bar';
+const BOTTOM_BAR_HOST_CLASS = 'agy-hs-bottom-bar-host';
 const POPOVER_ID = 'agy-harness-popover';
 const TOP_BTN_ID = 'agy-hs-global-summary-btn';
 const SUMMARY_BACKDROP_ID = 'agy-hs-summary-backdrop';
@@ -21,6 +23,8 @@ const SUMMARY_MODAL_ID = 'agy-hs-summary-modal';
 
 /** 内存中最多保留完整原始 steps 数组的会话数量（LRU 超限自动释放大数组防内存膨胀） */
 const MAX_FULL_SESSION_CACHES = 8;
+/** 多分屏并行同步的最大并发会话数 */
+const MAX_CONCURRENT_CASCADE_SYNCS = 3;
 
 /** 默认用户可配置项（面向所有开源用户开箱即用，不含任何个人本地耦合） */
 const DEFAULT_USER_SETTINGS = Object.freeze({
@@ -43,10 +47,13 @@ module.exports = {
   ACCOUNT_USAGE_STORAGE_KEY,
   STYLE_ID,
   BOTTOM_BAR_ID,
+  BOTTOM_BAR_CLASS,
+  BOTTOM_BAR_HOST_CLASS,
   POPOVER_ID,
   TOP_BTN_ID,
   SUMMARY_BACKDROP_ID,
   SUMMARY_MODAL_ID,
   MAX_FULL_SESSION_CACHES,
+  MAX_CONCURRENT_CASCADE_SYNCS,
   DEFAULT_USER_SETTINGS
 };

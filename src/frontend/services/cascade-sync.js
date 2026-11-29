@@ -7,6 +7,7 @@ const {
   setSessionCache,
   pruneSessionCachesLru
 } = require('../core/state');
+const { fastParseIsoMs } = require('../core/formatters');
 const { callLsRpc } = require('./rpc-client');
 const { computeTrajectoryStats } = require('../engines/trajectory-stats');
 
@@ -86,14 +87,17 @@ async function syncCascadeData(cascadeId, forceFull = false) {
   if (!cascadeId) return null;
 
   let cache = getSessionCache(cascadeId);
+  const wasFreshCache = !cache;
   if (!cache || forceFull || cache.evictedRaw) {
     const preservedComputed = !forceFull && cache?.computed ? cache.computed : null;
+    const preservedHydrated = !forceFull && cache ? !!cache.isHydrated : false;
     cache = {
       cascadeId,
       steps: [],
       generatorMetadata: [],
       computed: preservedComputed,
       evictedRaw: false,
+      isHydrated: preservedHydrated,
       lastDataSig: '',
       dataChanged: false,
       fetching: false,
@@ -106,6 +110,7 @@ async function syncCascadeData(cascadeId, forceFull = false) {
   cache.fetching = true;
 
   try {
+    const prevHydrated = !!cache.isHydrated;
     const prevGmCount = cache.generatorMetadata.length;
     const prevTotalTokens = cache.computed?.totalTokens || 0;
     const prevStatsSnap = cache.computed
@@ -115,9 +120,16 @@ async function syncCascadeData(cascadeId, forceFull = false) {
           cacheReadTokens: cache.computed.cacheReadTokens || 0,
           cacheCreationTokens: cache.computed.cacheCreationTokens || 0,
           outputTokens: cache.computed.outputTokens || 0,
-          thinkingTokens: (cache.computed.modelBreakdown || []).reduce((s, m) => s + (m.thinkingTokens || 0), 0)
+          thinkingTokens: cache.computed.totalThinkingTokens || 0
         }
-      : null;
+      : {
+          calls: 0,
+          uncachedInputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0
+        };
 
     // 重叠回看尾部 6 步与最后 2 条 GeneratorMetadata，单趟同时完成“刷新尾部状态 + 拉取新增项”
     const stepStart = cache.steps.length > 0 ? Math.max(0, cache.steps.length - 6) : 0;
@@ -139,10 +151,11 @@ async function syncCascadeData(cascadeId, forceFull = false) {
       cache.steps.splice(stepStart, cache.steps.length - stepStart, ...firstSteps);
     }
 
-    // 若首次加载长会话单页返回 >= 50 条，继续向后拉齐剩余分页
+    // 若首次加载长会话单页返回 >= 50 条，继续向后拉齐剩余分页（提升上限支持超长 Agentic 会话）
     if (firstSteps.length >= 50) {
+      const pageSize = firstSteps.length;
       let stepOffset = cache.steps.length;
-      for (let page = 0; page < 15; page++) {
+      for (let page = 0; page < 40; page++) {
         const stepResp = await callLsRpc('GetCascadeTrajectorySteps', {
           cascadeId,
           stepOffset
@@ -151,7 +164,7 @@ async function syncCascadeData(cascadeId, forceFull = false) {
         if (nextSteps.length === 0) break;
         cache.steps.push(...nextSteps);
         stepOffset += nextSteps.length;
-        if (nextSteps.length < 50) break;
+        if (nextSteps.length < Math.min(50, pageSize)) break;
       }
     }
 
@@ -161,8 +174,9 @@ async function syncCascadeData(cascadeId, forceFull = false) {
     }
 
     if (firstGm.length >= 50) {
+      const gmPageSize = firstGm.length;
       let gmOffset = cache.generatorMetadata.length;
-      for (let page = 0; page < 10; page++) {
+      for (let page = 0; page < 20; page++) {
         const gmResp = await callLsRpc('GetCascadeTrajectoryGeneratorMetadata', {
           cascadeId,
           generatorMetadataOffset: gmOffset
@@ -171,11 +185,12 @@ async function syncCascadeData(cascadeId, forceFull = false) {
         if (nextGm.length === 0) break;
         cache.generatorMetadata.push(...nextGm);
         gmOffset += nextGm.length;
-        if (nextGm.length < 50) break;
+        if (nextGm.length < Math.min(50, gmPageSize)) break;
       }
     }
 
     cache.lastFetchAt = Date.now();
+    cache.isHydrated = true;
     const nextSig = buildCascadeDataSignature(cache.steps, cache.generatorMetadata);
     if (!forceFull && cache.computed && cache.lastDataSig === nextSig) {
       cache.dataChanged = false;
@@ -188,10 +203,24 @@ async function syncCascadeData(cascadeId, forceFull = false) {
     pruneSessionCachesLru();
 
     // 若当前会话新增了模型调用或产生了新的 Token 消耗，精确记入当前登录账号的小时统计并通知配额刷新
+    // 同时识别“刚刚创建的新会话首轮调用”（已预热或首步创建时间在 90s 内），避免漏记首轮或误记历史会话
+    const firstStepIso = cache.steps[0]?.metadata?.createdAt || cache.steps[0]?.metadata?.startedAt || '';
+    const firstStepMs = firstStepIso ? fastParseIsoMs(firstStepIso) : NaN;
+    const isBrandNewFirstCall =
+      wasFreshCache &&
+      cache.generatorMetadata.length > 0 &&
+      cache.generatorMetadata.length <= 2 &&
+      Number.isFinite(firstStepMs) &&
+      Date.now() - firstStepMs <= 90 * 1000;
+
     const hasGrowth =
       cache.generatorMetadata.length > prevGmCount || (cache.computed?.totalTokens || 0) > prevTotalTokens;
-    if (hasGrowth && prevStatsSnap && prevGmCount > 0 && typeof runtimeHooks.onLiveAccountTokenDelta === 'function') {
-      const nextThink = (cache.computed?.modelBreakdown || []).reduce((s, m) => s + (m.thinkingTokens || 0), 0);
+    const shouldRecordDelta = hasGrowth && (prevHydrated || isBrandNewFirstCall);
+
+    if (shouldRecordDelta && typeof runtimeHooks.onLiveAccountTokenDelta === 'function') {
+      const nextThink =
+        cache.computed?.totalThinkingTokens ??
+        (cache.computed?.modelBreakdown || []).reduce((s, m) => s + (m.thinkingTokens || 0), 0);
       const tokenDelta = {
         calls: Math.max(0, (cache.computed?.requestSteps?.length || 0) - prevStatsSnap.calls),
         uncachedInputTokens: Math.max(0, (cache.computed?.uncachedInputTokens || 0) - prevStatsSnap.uncachedInputTokens),
@@ -202,7 +231,7 @@ async function syncCascadeData(cascadeId, forceFull = false) {
       };
       runtimeHooks.onLiveAccountTokenDelta(cascadeId, tokenDelta);
     }
-    if (hasGrowth && typeof runtimeHooks.onQuotaStale === 'function') {
+    if (shouldRecordDelta && typeof runtimeHooks.onQuotaStale === 'function') {
       runtimeHooks.onQuotaStale();
     }
 

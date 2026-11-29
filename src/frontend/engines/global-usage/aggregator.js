@@ -6,22 +6,10 @@ const { loadGlobalIndexCache } = require('./cache-store');
 const { buildHourlyBucketsFromGmList } = require('./indexer');
 
 /**
- * 若当前打开的活跃会话在内存中有比持久化索引更新的实时步骤数据，
- * 直接在内存中零延迟构造该会话的最新桶快照，确保点击「用量汇总」首帧 0ms 即包含刚刚发生的消耗！
+ * 若当前已打开的活跃/分屏/子代理会话在内存中有比持久化索引更新的实时步骤数据，
+ * 直接在内存中零延迟构造全部可见会话的最新桶快照，确保点击「用量汇总」首帧 0ms 即包含所有分屏刚刚发生的消耗！
  */
-function getLiveActiveConvOverride() {
-  const cid = appState.activeCascadeId;
-  if (!cid) return null;
-  const liveCache = appState.sessionCaches.get(cid);
-  if (!liveCache || liveCache.evictedRaw || !Array.isArray(liveCache.generatorMetadata) || liveCache.generatorMetadata.length === 0) {
-    return null;
-  }
-  const indexCache = loadGlobalIndexCache();
-  const persisted = indexCache.convs?.[cid];
-  if (persisted && persisted.syncedAt >= (liveCache.lastFetchAt || 0)) {
-    return null;
-  }
-
+function buildLiveOverrideEntry(cid, liveCache, persisted) {
   const steps = liveCache.steps || [];
   const stepTsMap = new Map();
   let minTs = Date.now();
@@ -45,23 +33,68 @@ function getLiveActiveConvOverride() {
     return maxTs;
   });
 
+  const cachedMeta = appState.conversationMetaCache.get(cid);
+  const activePane = (appState.activePanes || []).find((p) => p.cascadeId === cid);
   const docTitle =
-    (typeof document !== 'undefined' ? document.title?.split(' - ')?.[0] : '') || '';
+    cid === appState.activeCascadeId && typeof document !== 'undefined'
+      ? document.title?.split(' - ')?.[0] || ''
+      : '';
 
   return {
-    id: cid,
-    entry: {
-      m: maxTs,
-      s: persisted?.s || 0,
-      c: persisted?.c || minTs,
-      t: persisted?.t || docTitle || `当前会话 (${cid.slice(0, 8)})`,
-      w: persisted?.w || '当前工作区',
-      sub: persisted?.sub || 0,
-      acct: appState.activeAccountId || persisted?.acct || '',
-      syncedAt: liveCache.lastFetchAt || Date.now(),
-      b: buckets
-    }
+    m: maxTs,
+    s: persisted?.s || 0,
+    c: persisted?.c || minTs,
+    t: persisted?.t || cachedMeta?.title || activePane?.title || docTitle || `当前会话 (${cid.slice(0, 8)})`,
+    w: persisted?.w || cachedMeta?.workspaceName || '当前工作区',
+    sub: cachedMeta ? (cachedMeta.isSubagent ? 1 : 0) : persisted?.sub || (activePane?.isSubagent ? 1 : 0),
+    acct: appState.activeAccountId || persisted?.acct || '',
+    syncedAt: liveCache.lastFetchAt || Date.now(),
+    b: buckets
   };
+}
+
+function getLiveVisibleConvOverrides() {
+  const overrides = new Map();
+  const indexCache = loadGlobalIndexCache();
+
+  const candidateIds = new Set(appState.visibleCascadeIds);
+  if (appState.activeCascadeId) candidateIds.add(appState.activeCascadeId);
+  // 同时兼顾内存中近期活跃且未淘汰原始数据的会话
+  for (const [cid, cacheEntry] of appState.sessionCaches.entries()) {
+    if (!cacheEntry?.evictedRaw && cacheEntry?.generatorMetadata?.length > 0) {
+      candidateIds.add(cid);
+    }
+  }
+
+  for (const cid of candidateIds) {
+    if (!cid) continue;
+    const liveCache = appState.sessionCaches.get(cid);
+    if (
+      !liveCache ||
+      liveCache.evictedRaw ||
+      !Array.isArray(liveCache.generatorMetadata) ||
+      liveCache.generatorMetadata.length === 0
+    ) {
+      continue;
+    }
+    const persisted = indexCache.convs?.[cid];
+    if (persisted && persisted.syncedAt >= (liveCache.lastFetchAt || 0)) {
+      continue;
+    }
+    overrides.set(cid, buildLiveOverrideEntry(cid, liveCache, persisted));
+  }
+
+  return overrides;
+}
+
+function getLiveActiveConvOverride() {
+  const overrides = getLiveVisibleConvOverrides();
+  const cid = appState.activeCascadeId;
+  if (cid && overrides.has(cid)) {
+    return { id: cid, entry: overrides.get(cid) };
+  }
+  const first = overrides.entries().next();
+  return first.done ? null : { id: first.value[0], entry: first.value[1] };
 }
 
 /**
@@ -69,7 +102,7 @@ function getLiveActiveConvOverride() {
  */
 function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {}) {
   const cache = loadGlobalIndexCache();
-  const liveOverride = getLiveActiveConvOverride();
+  const liveOverrides = getLiveVisibleConvOverrides();
   const accountFilterId = filterOpts?.accountFilterId || '';
   const accountActiveSinceMs = Number(filterOpts?.accountActiveSinceMs || 0);
   const convAccountMap = filterOpts?.convAccountMap || null;
@@ -102,12 +135,14 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
   let subCalls = 0;
 
   const convEntries = Object.entries(cache.convs || {});
-  if (liveOverride && !cache.convs?.[liveOverride.id]) {
-    convEntries.push([liveOverride.id, liveOverride.entry]);
+  for (const [liveCid, liveEntry] of liveOverrides.entries()) {
+    if (!cache.convs?.[liveCid]) {
+      convEntries.push([liveCid, liveEntry]);
+    }
   }
 
   for (const [cid, rawConv] of convEntries) {
-    const conv = liveOverride && liveOverride.id === cid ? liveOverride.entry : rawConv;
+    const conv = liveOverrides.has(cid) ? liveOverrides.get(cid) : rawConv;
     if (!conv || !Array.isArray(conv.b) || conv.b.length === 0) continue;
 
     const convAcct = conv.acct || (convAccountMap ? convAccountMap[cid] || '' : '');
@@ -440,5 +475,6 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
 
 module.exports = {
   getLiveActiveConvOverride,
+  getLiveVisibleConvOverrides,
   aggregateGlobalStatsForRange
 };

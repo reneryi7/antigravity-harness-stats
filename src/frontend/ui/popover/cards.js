@@ -299,24 +299,18 @@ function renderSessionStatsPopover(stats) {
   `;
 }
 
-/** 渲染卡片 2：会话 Token 用量浮层 */
-function renderGlobalTokenPopover(stats) {
+/** 渲染单会话 Token 浮层内的统计行（供初次渲染与原地更新复用） */
+function renderGlobalTokenRowsHtml(stats) {
   const hitPercent = Math.round(stats.cacheHitRate);
-  const isAdv = !!appState.advancedExpanded.token;
-  const models = stats.modelBreakdown || [];
-  const modelsHtml = isAdv ? renderModelBreakdownItemsHtml(models) : '';
+  const thinkTok =
+    stats.totalThinkingTokens ??
+    (stats.modelBreakdown || []).reduce((s, m) => s + (m.thinkingTokens || 0), 0);
+  const thinkShareStr =
+    thinkTok > 0 && stats.outputTokens > 0
+      ? ` (${Math.round((thinkTok / stats.outputTokens) * 100)}%)`
+      : '';
 
   return `
-    <div class="agy-hs-pop-header">
-      <span class="agy-hs-pop-title">${ICONS.database}<span>Token 用量</span></span>
-      <span class="agy-hs-pop-header-right">
-        <span class="agy-hs-pop-value">${formatExactNumber(stats.totalTokens)} tok</span>
-        <button type="button" class="agy-hs-adv-btn ${isAdv ? 'agy-hs-adv-btn-active' : ''}" data-hs-adv-toggle="token" title="${isAdv ? '收起具体型号明细' : '高级显示：查看各官方具体型号 Token 用量'}">
-          ${ICONS.advanced}
-        </button>
-      </span>
-    </div>
-    <div class="agy-hs-pop-rows">
       <div class="agy-hs-pop-row">
         <span class="agy-hs-pop-label">缓存命中</span>
         <span class="agy-hs-pop-val">${hitPercent}%</span>
@@ -341,6 +335,34 @@ function renderGlobalTokenPopover(stats) {
         <span class="agy-hs-pop-label">输出</span>
         <span class="agy-hs-pop-val">${formatExactNumber(stats.outputTokens)} tok</span>
       </div>
+      ${
+        thinkTok > 0
+          ? `<div class="agy-hs-pop-row">
+              <span class="agy-hs-pop-label">其中思考推理</span>
+              <span class="agy-hs-pop-val">${formatExactNumber(thinkTok)} tok${thinkShareStr}</span>
+            </div>`
+          : ''
+      }`;
+}
+
+/** 渲染卡片 2：会话 Token 用量浮层 */
+function renderGlobalTokenPopover(stats) {
+  const isAdv = !!appState.advancedExpanded.token;
+  const models = stats.modelBreakdown || [];
+  const modelsHtml = isAdv ? renderModelBreakdownItemsHtml(models) : '';
+
+  return `
+    <div class="agy-hs-pop-header">
+      <span class="agy-hs-pop-title">${ICONS.database}<span>Token 用量</span></span>
+      <span class="agy-hs-pop-header-right">
+        <span class="agy-hs-pop-value">${formatExactNumber(stats.totalTokens)} tok</span>
+        <button type="button" class="agy-hs-adv-btn ${isAdv ? 'agy-hs-adv-btn-active' : ''}" data-hs-adv-toggle="token" title="${isAdv ? '收起具体型号明细' : '高级显示：查看各官方具体型号 Token 用量'}">
+          ${ICONS.advanced}
+        </button>
+      </span>
+    </div>
+    <div class="agy-hs-pop-rows">
+      ${renderGlobalTokenRowsHtml(stats)}
     </div>
     <div class="agy-hs-adv-drawer ${isAdv ? 'agy-hs-adv-open' : ''}" data-hs-adv-drawer="token">
       <div class="agy-hs-adv-inner">
@@ -448,6 +470,14 @@ function renderTurnUsagePopover(turn, stats) {
         <span class="agy-hs-pop-label">输出</span>
         <span class="agy-hs-pop-val">${formatExactNumber(turn.outputTokens)} tok</span>
       </div>
+      ${
+        turn.thinkingTokens > 0
+          ? `<div class="agy-hs-pop-row">
+              <span class="agy-hs-pop-label">其中思考推理</span>
+              <span class="agy-hs-pop-val">${formatExactNumber(turn.thinkingTokens)} tok</span>
+            </div>`
+          : ''
+      }
     </div>
   `;
 }
@@ -459,6 +489,7 @@ module.exports = {
   renderQuotaWindowCardHtml,
   renderAccountQuotaPopover,
   renderSessionStatsPopover,
+  renderGlobalTokenRowsHtml,
   renderGlobalTokenPopover,
   renderContextWindowPopover,
   renderTurnUsagePopover

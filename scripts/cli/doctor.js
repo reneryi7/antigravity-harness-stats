@@ -140,10 +140,15 @@ async function runDoctor() {
   } else {
     console.log(`  - DevToolsActivePort : ${live.port} (检测到 ${live.pages.length} 个主界面窗口)`);
     live.pages.forEach((p, idx) => {
+      const barInfo = p.hasBottomBar
+        ? p.bottomBarsCount > 1
+          ? `✓ (${p.bottomBarsCount}分屏)`
+          : '✓'
+        : '待加载';
       console.log(
         `  - 窗口 #${idx + 1}: 扩展=${p.version ? '✓ v' + p.version : '✗ 未加载'} | 顶栏按钮=${
           p.hasTopSummaryBtn ? '✓' : '隐藏/待加载'
-        } | 底部胶囊栏=${p.hasBottomBar ? '✓' : '待加载'}`
+        } | 底部胶囊栏=${barInfo}`
       );
     });
   }

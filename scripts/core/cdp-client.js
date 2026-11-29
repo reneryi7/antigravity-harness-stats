@@ -227,7 +227,9 @@ async function inspectLiveWindowsState() {
             expression: `JSON.stringify({
               title: document.title,
               version: window.__AGY_HARNESS_STATS__?.version || null,
-              hasBottomBar: !!document.getElementById('agy-harness-bottom-bar'),
+              hasBottomBar: !!document.querySelector('.agy-hs-bottom-bar, #agy-harness-bottom-bar'),
+              bottomBarsCount: document.querySelectorAll('.agy-hs-bottom-bar, #agy-harness-bottom-bar').length,
+              panesCount: window.__AGY_HARNESS_STATS__?.getPanes?.()?.length || 0,
               turnPills: document.querySelectorAll('.agy-hs-turn-group').length,
               hasTopSummaryBtn: !!document.getElementById('agy-hs-global-summary-btn'),
               hasElectronNative: typeof window.electronNative !== 'undefined',

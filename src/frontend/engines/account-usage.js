@@ -11,6 +11,7 @@ const MAX_CONV_ACCOUNT_MAP = 600;
 
 let storeCache = null;
 let saveTimer = null;
+let pendingDeltaQueue = []; // 未落盘的跨窗口增量队列，防多窗口写 localStorage 互相覆盖
 
 /** 将邮箱格式化为紧凑且保护隐私的展示标签 */
 function formatCompactAccountLabel(email = '', name = '') {
@@ -53,8 +54,7 @@ function createEmptyAccountRecord(info = {}, nowMs = Date.now()) {
   };
 }
 
-function loadAccountUsageStore() {
-  if (storeCache) return storeCache;
+function readStoreFromStorageRaw() {
   try {
     if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem(ACCOUNT_USAGE_STORAGE_KEY);
@@ -64,19 +64,50 @@ function loadAccountUsageStore() {
           if (!parsed.convAccountMap || typeof parsed.convAccountMap !== 'object') {
             parsed.convAccountMap = {};
           }
-          storeCache = parsed;
-          return storeCache;
+          return parsed;
         }
       }
     }
   } catch {}
-  storeCache = createEmptyStore();
+  return null;
+}
+
+function applyDeltaToStore(targetStore, item) {
+  if (!targetStore || !item) return;
+  if (item.cascadeId && item.acctId && item.acctId !== '__local_default__') {
+    targetStore.convAccountMap[item.cascadeId] = item.acctId;
+  }
+  let acct = targetStore.accounts[item.acctId];
+  if (!acct) {
+    acct = createEmptyAccountRecord(item.accountMeta || { id: item.acctId, displayName: '当前账号' }, item.nowMs);
+    targetStore.accounts[item.acctId] = acct;
+    if (!targetStore.activeAccountId) targetStore.activeAccountId = item.acctId;
+  }
+  if (!acct.hourlyBuckets || typeof acct.hourlyBuckets !== 'object') {
+    acct.hourlyBuckets = {};
+  }
+  const cur = acct.hourlyBuckets[item.hourKey] || [0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 6; i++) {
+    cur[i] = Number(cur[i] || 0) + Number(item.delta[i] || 0);
+  }
+  acct.hourlyBuckets[item.hourKey] = cur;
+  acct.lastSeenAt = Math.max(acct.lastSeenAt || 0, item.nowMs);
+}
+
+function loadAccountUsageStore() {
+  if (storeCache) return storeCache;
+  storeCache = readStoreFromStorageRaw() || createEmptyStore();
   return storeCache;
 }
 
 function reloadAccountUsageStoreFromStorage() {
-  storeCache = null;
-  return loadAccountUsageStore();
+  const disk = readStoreFromStorageRaw() || createEmptyStore();
+  // 重新加载其他窗口写入的磁盘状态时，保留并重放本窗口尚未落盘的增量队列，零丢数
+  for (let i = 0; i < pendingDeltaQueue.length; i++) {
+    applyDeltaToStore(disk, pendingDeltaQueue[i]);
+  }
+  storeCache = disk;
+  return storeCache;
 }
 
 function pruneAccountBuckets(acct, nowMs = Date.now()) {
@@ -96,19 +127,52 @@ function flushAccountUsageStoreNow() {
   }
   if (!storeCache || typeof localStorage === 'undefined') return;
   try {
+    // 若存在跨窗口增量队列，落盘前先重读磁盘最新快照再无损合入，防止多开窗口并发互覆
+    let target = storeCache;
+    if (pendingDeltaQueue.length > 0) {
+      const disk = readStoreFromStorageRaw();
+      if (disk) {
+        for (const [acctId, memAcct] of Object.entries(storeCache.accounts || {})) {
+          if (!disk.accounts[acctId]) {
+            disk.accounts[acctId] = createEmptyAccountRecord(memAcct, memAcct.lastSeenAt || Date.now());
+          } else {
+            if (memAcct.email) disk.accounts[acctId].email = memAcct.email;
+            if (memAcct.name) disk.accounts[acctId].name = memAcct.name;
+            if (memAcct.displayName) disk.accounts[acctId].displayName = memAcct.displayName;
+            if (memAcct.planName) disk.accounts[acctId].planName = memAcct.planName;
+            if (memAcct.activeSinceAt) {
+              disk.accounts[acctId].activeSinceAt = Math.max(
+                disk.accounts[acctId].activeSinceAt || 0,
+                memAcct.activeSinceAt
+              );
+            }
+          }
+        }
+        if (storeCache.activeAccountId) {
+          disk.activeAccountId = storeCache.activeAccountId;
+        }
+        for (let i = 0; i < pendingDeltaQueue.length; i++) {
+          applyDeltaToStore(disk, pendingDeltaQueue[i]);
+        }
+        target = disk;
+        storeCache = disk;
+      }
+      pendingDeltaQueue = [];
+    }
+
     const nowMs = Date.now();
-    for (const acct of Object.values(storeCache.accounts || {})) {
+    for (const acct of Object.values(target.accounts || {})) {
       pruneAccountBuckets(acct, nowMs);
     }
-    const convKeys = Object.keys(storeCache.convAccountMap || {});
+    const convKeys = Object.keys(target.convAccountMap || {});
     if (convKeys.length > MAX_CONV_ACCOUNT_MAP) {
       const trimmed = {};
       for (const k of convKeys.slice(convKeys.length - 450)) {
-        trimmed[k] = storeCache.convAccountMap[k];
+        trimmed[k] = target.convAccountMap[k];
       }
-      storeCache.convAccountMap = trimmed;
+      target.convAccountMap = trimmed;
     }
-    localStorage.setItem(ACCOUNT_USAGE_STORAGE_KEY, JSON.stringify(storeCache));
+    localStorage.setItem(ACCOUNT_USAGE_STORAGE_KEY, JSON.stringify(target));
   } catch {}
 }
 
@@ -125,6 +189,7 @@ function clearAccountUsageStore() {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  pendingDeltaQueue = [];
   storeCache = createEmptyStore();
   try {
     if (typeof localStorage !== 'undefined') {
@@ -221,30 +286,27 @@ function recordLiveAccountTokenDelta(cascadeId, delta, nowMs = Date.now()) {
   if (dCalls <= 0 && dIn + dCr + dCc + dOut <= 0) return;
 
   const store = loadAccountUsageStore();
-  if (cascadeId && store.activeAccountId) {
-    store.convAccountMap[cascadeId] = store.activeAccountId;
-  }
   const acctId = store.activeAccountId || '__local_default__';
-  let acct = store.accounts[acctId];
-  if (!acct) {
-    acct = createEmptyAccountRecord({ id: acctId, displayName: '当前账号' }, nowMs);
-    store.accounts[acctId] = acct;
-    if (!store.activeAccountId) store.activeAccountId = acctId;
-  }
-  if (!acct.hourlyBuckets || typeof acct.hourlyBuckets !== 'object') {
-    acct.hourlyBuckets = {};
-  }
-
+  const existingAcct = store.accounts[acctId];
   const hourKey = String(Math.floor(nowMs / 3600000));
-  const cur = acct.hourlyBuckets[hourKey] || [0, 0, 0, 0, 0, 0];
-  cur[0] += dCalls;
-  cur[1] += dIn;
-  cur[2] += dCr;
-  cur[3] += dCc;
-  cur[4] += dOut;
-  cur[5] += dThink;
-  acct.hourlyBuckets[hourKey] = cur;
-  acct.lastSeenAt = nowMs;
+  const deltaItem = {
+    acctId,
+    hourKey,
+    cascadeId: cascadeId || '',
+    nowMs,
+    accountMeta: existingAcct
+      ? {
+          id: existingAcct.id,
+          email: existingAcct.email,
+          name: existingAcct.name,
+          displayName: existingAcct.displayName,
+          planName: existingAcct.planName
+        }
+      : { id: acctId, displayName: '当前账号' },
+    delta: [dCalls, dIn, dCr, dCc, dOut, dThink]
+  };
+  applyDeltaToStore(store, deltaItem);
+  pendingDeltaQueue.push(deltaItem);
   scheduleSaveAccountUsageStore();
 }
 

@@ -2,11 +2,19 @@
 
 const {
   BOTTOM_BAR_ID,
+  BOTTOM_BAR_CLASS,
+  BOTTOM_BAR_HOST_CLASS,
   POPOVER_ID,
   TOP_BTN_ID,
   SUMMARY_BACKDROP_ID
 } = require('./core/constants');
-const { EXT_VERSION, INSTANCE_ID, appState, runtimeHooks } = require('./core/state');
+const {
+  EXT_VERSION,
+  INSTANCE_ID,
+  appState,
+  runtimeHooks,
+  recordObservedCascadeId
+} = require('./core/state');
 const {
   getSettings,
   onSettingsChange,
@@ -21,6 +29,10 @@ const {
   flushDeferredSyncOnVisible,
   disposeSyncScheduler
 } = require('./services/sync-scheduler');
+const {
+  discoverActivePanes,
+  installSpaNavigationMonitor
+} = require('./services/pane-resolver');
 const {
   fetchOfficialQuotaSummary,
   markOfficialQuotaStale,
@@ -40,6 +52,8 @@ const {
 } = require('./engines/account-usage');
 const { STYLE_ID, injectStyles } = require('./ui/styles-injector');
 const {
+  getPopoverElement,
+  hidePopoverImmediate,
   repositionPopoverIfOpen,
   onWinPointerUp,
   onDocPointerDown,
@@ -47,12 +61,12 @@ const {
   disposePopoverState
 } = require('./ui/popover');
 const {
-  cleanupBottomBarHostMarks,
-  mountOrUpdateBottomBar
+  removeAllBottomBars,
+  mountOrUpdateBottomBars
 } = require('./ui/bottom-bar');
 const {
   removeAllTurnBadges,
-  mountOrUpdateTurnBadges
+  mountOrUpdateTurnBadgesForPanes
 } = require('./ui/turn-badges');
 const {
   clearStaleWcoClearedMarks,
@@ -67,9 +81,12 @@ const {
   renderSummaryModalContent
 } = require('./ui/summary-modal/modal');
 
-const CASCADE_ID_BODY_RE = /"cascadeId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
+const CASCADE_ID_BODY_RE =
+  /"(?:cascadeId|conversationId)"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
 const IGNORED_MUTATION_SELECTOR = [
   `#${BOTTOM_BAR_ID}`,
+  `.${BOTTOM_BAR_HOST_CLASS}`,
+  `.${BOTTOM_BAR_CLASS}`,
   `#${POPOVER_ID}`,
   `#${TOP_BTN_ID}`,
   `#${SUMMARY_BACKDROP_ID}`,
@@ -94,7 +111,9 @@ function isIgnoredOverlayPortalNode(node) {
     node.id === BOTTOM_BAR_ID ||
     node.id === POPOVER_ID ||
     node.id === TOP_BTN_ID ||
-    node.id === SUMMARY_BACKDROP_ID
+    node.id === SUMMARY_BACKDROP_ID ||
+    node.classList?.contains(BOTTOM_BAR_HOST_CLASS) ||
+    node.classList?.contains(BOTTOM_BAR_CLASS)
   ) {
     return true;
   }
@@ -109,6 +128,26 @@ function isIgnoredOverlayPortalNode(node) {
   return false;
 }
 
+/** 零临时数组分配检查 body/html 子树增删是否全为可忽略的 Portal 节点 */
+function isAllIgnoredPortalMutation(mutation) {
+  let count = 0;
+  const added = mutation.addedNodes;
+  if (added) {
+    for (let i = 0; i < added.length; i++) {
+      count++;
+      if (!isIgnoredOverlayPortalNode(added[i])) return false;
+    }
+  }
+  const removed = mutation.removedNodes;
+  if (removed) {
+    for (let i = 0; i < removed.length; i++) {
+      count++;
+      if (!isIgnoredOverlayPortalNode(removed[i])) return false;
+    }
+  }
+  return count > 0;
+}
+
 let activeDomObserver = null;
 
 function flushSelfDomMutations() {
@@ -119,17 +158,49 @@ function flushSelfDomMutations() {
   }
 }
 
+/**
+ * 统一多面板渲染主入口：
+ * - 实时发现当前窗口内全部独立分屏、新建会话首页与子代理面板；
+ * - 严格按面板隔离绑定各自的 cascadeId，退出到新建页时立即清空残留 activeCascadeId；
+ * - 独立挂载/刷新每个面板的底栏胶囊与每轮用量徽标，并按需触发未缓存分屏的并发增量同步。
+ */
 function renderAllToDom(options = {}) {
-  if (appState.isDisposed) return;
+  if (appState.isDisposed) return [];
 
-  const cid = detectCascadeIdFromUrl() || appState.activeCascadeId;
-  if (cid && cid !== appState.activeCascadeId) {
-    appState.activeCascadeId = cid;
-    triggerSync(cid);
+  const panes = discoverActivePanes();
+  appState.activePanes = panes;
+
+  const nextVisibleIds = new Set();
+  let primaryNormalCid = null;
+  let firstAnyCid = null;
+  for (let i = 0; i < panes.length; i++) {
+    const p = panes[i];
+    if (!p.cascadeId) continue;
+    nextVisibleIds.add(p.cascadeId);
+    if (!firstAnyCid) firstAnyCid = p.cascadeId;
+    if (!primaryNormalCid && p.paneKind === 'conversation') {
+      primaryNormalCid = p.cascadeId;
+    }
+  }
+  appState.visibleCascadeIds = nextVisibleIds;
+
+  const urlCid = detectCascadeIdFromUrl();
+  if (urlCid && (nextVisibleIds.has(urlCid) || panes.length === 0)) {
+    appState.activeCascadeId = urlCid;
+  } else if (primaryNormalCid || firstAnyCid) {
+    appState.activeCascadeId = primaryNormalCid || firstAnyCid;
+  } else {
+    // 没有任何可见对话分屏（例如已退回新建会话界面）时，严格清空 activeCascadeId，杜绝旧会话残留
+    appState.activeCascadeId = null;
   }
 
-  const cache = cid ? appState.sessionCaches.get(cid) : null;
-  const stats = cache?.computed || null;
+  // 对尚未拉取或原始数组已被淘汰的可见分屏，自动触发按 ID 并发增量同步
+  for (const cid of nextVisibleIds) {
+    const cache = appState.sessionCaches.get(cid);
+    if (!cache || cache.evictedRaw) {
+      triggerSync(cid, 45);
+    }
+  }
 
   appState.isUpdatingDom = true;
   try {
@@ -137,16 +208,17 @@ function renderAllToDom(options = {}) {
     if (!options.quotaOnly) {
       mountOrUpdateTopSummaryButton(!!options.forceTopGeometry);
     }
-    // 支持在空白首页或新开未发消息的对话中独立挂载最左侧的实时账号额度胶囊！
-    mountOrUpdateBottomBar(stats);
+    mountOrUpdateBottomBars(panes);
     if (!options.quotaOnly) {
-      mountOrUpdateTurnBadges(stats);
+      mountOrUpdateTurnBadgesForPanes(panes);
     }
   } finally {
     // 同步清空本次自身修改产生的 MutationRecord 队列，避免异步微任务回调仍触发二次渲染
     flushSelfDomMutations();
     appState.isUpdatingDom = false;
   }
+
+  return panes;
 }
 
 /** 注册跨模块运行时解耦回调 */
@@ -168,7 +240,7 @@ function wireRuntimeHooks() {
   runtimeHooks.renderSummaryModalContent = renderSummaryModalContent;
 }
 
-/** 拦截 window.fetch 感知 LanguageServerService 活动，实现事件驱动更新 */
+/** 拦截 window.fetch 感知 LanguageServerService 活动，实现多分屏精准事件驱动更新 */
 function installFetchInterceptor() {
   const orig = appState.originalFetch;
   if (typeof orig !== 'function') return;
@@ -192,21 +264,53 @@ function installFetchInterceptor() {
       urlStr.endsWith('/StatUri') ||
       urlStr.endsWith('/ReadDir');
 
+    let observedCid = null;
     if (!isIgnoredRpc) {
       const bodyStr = init?.body;
-      if (typeof bodyStr === 'string' && bodyStr.length < 32000 && bodyStr.includes('cascadeId')) {
+      if (
+        typeof bodyStr === 'string' &&
+        bodyStr.length < 32000 &&
+        (bodyStr.includes('cascadeId') || bodyStr.includes('conversationId'))
+      ) {
         const m = bodyStr.match(CASCADE_ID_BODY_RE);
         if (m && m[1]) {
-          appState.activeCascadeId = m[1];
+          observedCid = m[1];
+          recordObservedCascadeId(observedCid);
         }
       }
-      triggerSync(appState.activeCascadeId, 650);
+
+      const isSendOrStartRpc =
+        urlStr.endsWith('/SendUserCascadeMessage') ||
+        urlStr.endsWith('/StartCascade') ||
+        urlStr.endsWith('/HandleCascadeUserInteraction');
+
+      // 仅对当前实际可见的会话触发同步，绝不用后台其他会话污染新建会话界面！
+      if (observedCid && (appState.visibleCascadeIds.has(observedCid) || isSendOrStartRpc)) {
+        triggerSync(observedCid, 550);
+      } else if (!observedCid && appState.visibleCascadeIds.size > 0) {
+        for (const cid of appState.visibleCascadeIds) {
+          triggerSync(cid, 650);
+        }
+      }
     }
 
     const p = orig.apply(this, arguments);
     if (!isIgnoredRpc) {
       p.then(() => {
-        triggerSync(appState.activeCascadeId, 450);
+        if (appState.isDisposed) return;
+        if (observedCid && appState.visibleCascadeIds.has(observedCid)) {
+          triggerSync(observedCid, 420);
+        } else if (
+          urlStr.endsWith('/SendUserCascadeMessage') ||
+          urlStr.endsWith('/StartCascade')
+        ) {
+          // 新发送首条消息后短暂延迟重新发现面板，及时绑定刚生成的会话 ID
+          setTimeout(() => {
+            if (appState.isDisposed) return;
+            renderAllToDom();
+            if (observedCid) triggerSync(observedCid, 200);
+          }, 220);
+        }
       }).catch(() => {});
     }
     return p;
@@ -229,21 +333,25 @@ function bootstrap() {
   });
   const disposeCrossWindow = installCrossWindowSyncListener();
 
-  // 低开销 DOM 观察器：源头忽略 Monaco 编辑器、Xterm 终端、代码块及扩展自身节点，防抖提升至 180ms
+  // 低开销 DOM 观察器：源头忽略 Monaco 编辑器、Xterm 终端、代码块及扩展自身多实例节点
   let domRenderTimer = null;
-  let pendingChatContentChanged = false;
+  let routeFollowupTimer = null;
+  const pendingChatChangedNodes = new Set();
   const domObserver = new MutationObserver((mutations) => {
     if (appState.isUpdatingDom || isDocumentHidden()) return;
     let relevant = false;
     const scanLimit = Math.min(mutations.length, 64);
     for (let i = 0; i < scanLimit; i++) {
-      const t = mutations[i].target;
+      const m = mutations[i];
+      const t = m.target;
       if (!t || t.nodeType !== 1) continue;
       if (
         t.id === BOTTOM_BAR_ID ||
         t.id === POPOVER_ID ||
         t.id === TOP_BTN_ID ||
-        t.id === SUMMARY_BACKDROP_ID
+        t.id === SUMMARY_BACKDROP_ID ||
+        t.classList?.contains(BOTTOM_BAR_HOST_CLASS) ||
+        t.classList?.contains(BOTTOM_BAR_CLASS)
       ) {
         continue;
       }
@@ -252,20 +360,18 @@ function bootstrap() {
       }
       // 当原生设置弹窗、图片附件预览灯箱或 Tooltip Portal 挂入/移出 document.body 时直接跳过，0 重排不卡顿
       if (t === document.body || t === document.documentElement) {
-        const m = mutations[i];
-        const touched = [...(m.addedNodes || []), ...(m.removedNodes || [])];
-        if (touched.length > 0 && touched.every(isIgnoredOverlayPortalNode)) {
+        if (isAllIgnoredPortalMutation(m)) {
           continue;
         }
       }
       relevant = true;
       if (
-        t.classList?.contains('scroll-mt-4') ||
-        t.hasAttribute?.('data-turn-content') ||
-        t.closest?.('.scroll-mt-4, [data-turn-content]')
+        pendingChatChangedNodes.size < 16 &&
+        (t.classList?.contains('scroll-mt-4') ||
+          t.hasAttribute?.('data-turn-content') ||
+          t.closest?.('.scroll-mt-4, [data-turn-content]'))
       ) {
-        pendingChatContentChanged = true;
-        break;
+        pendingChatChangedNodes.add(t);
       }
     }
     if (!relevant) return;
@@ -273,57 +379,87 @@ function bootstrap() {
     if (!domRenderTimer) {
       domRenderTimer = setTimeout(() => {
         domRenderTimer = null;
-        const chatChanged = pendingChatContentChanged;
-        pendingChatContentChanged = false;
+        const changedNodes = Array.from(pendingChatChangedNodes);
+        pendingChatChangedNodes.clear();
         if (appState.isDisposed || isDocumentHidden()) return;
 
-        const urlCid = detectCascadeIdFromUrl();
-        if (urlCid && urlCid !== appState.activeCascadeId) {
-          appState.activeCascadeId = urlCid;
-          triggerSync(urlCid, 50);
-        } else {
-          const cid = urlCid || appState.activeCascadeId;
-          const cache = cid ? appState.sessionCaches.get(cid) : null;
-          if (chatChanged && cid && (!cache || Date.now() - cache.lastFetchAt > 1100)) {
-            triggerSync(cid, 240);
-          } else {
-            renderAllToDom();
+        const panes = renderAllToDom();
+        if (changedNodes.length > 0 && panes.length > 0) {
+          const now = Date.now();
+          const syncedIds = new Set();
+          for (let i = 0; i < panes.length; i++) {
+            const pane = panes[i];
+            if (!pane.cascadeId || syncedIds.has(pane.cascadeId)) continue;
+            const touchedThisPane = changedNodes.some(
+              (n) => n.isConnected && pane.rootEl && (pane.rootEl === n || pane.rootEl.contains(n))
+            );
+            if (!touchedThisPane) continue;
+            const cache = appState.sessionCaches.get(pane.cascadeId);
+            if (!cache || now - cache.lastFetchAt > 1100) {
+              syncedIds.add(pane.cascadeId);
+              triggerSync(pane.cascadeId, 220);
+            }
           }
         }
       }, 180);
     }
   });
 
-  // 低功耗自适应心跳：窗口隐藏或处于非生成静默空闲态时零 DOM 查询、零无效网络轮询！
+  // 低功耗自适应心跳：按各可见分屏分别判定生成态，窗口隐藏与全空闲态 0% 待机 CPU！
+  let lastHeartbeatUrlCid = detectCascadeIdFromUrl();
   const heartbeatInterval = setInterval(() => {
     if (appState.isDisposed || isDocumentHidden()) return;
 
     const urlCid = detectCascadeIdFromUrl();
-    if (urlCid && urlCid !== appState.activeCascadeId) {
-      appState.activeCascadeId = urlCid;
-      triggerSync(urlCid, 50);
+    if (urlCid !== lastHeartbeatUrlCid) {
+      lastHeartbeatUrlCid = urlCid;
+      if (!urlCid) {
+        const pop = getPopoverElement();
+        if (pop && pop.style.display === 'block' && pop.dataset.hsActiveKey !== 'quota') {
+          hidePopoverImmediate();
+        }
+      }
+      renderAllToDom({ forceTopGeometry: true });
       return;
     }
 
-    const cid = urlCid || appState.activeCascadeId;
-    if (!cid) {
-      // 首页仅当底栏尚未挂载时执行一次轻量挂载检查
-      if (!document.getElementById(BOTTOM_BAR_ID) && getSettings().showQuotaPill) {
+    const panes = appState.activePanes;
+    if (!panes || panes.length === 0) {
+      if (
+        !document.querySelector(`.${BOTTOM_BAR_HOST_CLASS}`) &&
+        document.querySelector('[data-testid="agent-input-box"]') &&
+        getSettings().showQuotaPill
+      ) {
         renderAllToDom();
       }
       return;
     }
 
-    const isGeneratingDom = !!document.querySelector(
-      '[data-testid="input-cancel-button"], [data-testid="send-button-loading"]'
-    );
-    const cache = appState.sessionCaches.get(cid);
-    const hasPendingStep = cache ? hasPendingOrCompactingSteps(cache.steps) : false;
-
-    if (isGeneratingDom || hasPendingStep || !cache || cache.evictedRaw) {
-      triggerSync(cid, 90);
+    // 若任意已记录分屏 DOM 已脱离（例如关闭了右侧分屏或切换路由），立即重扫
+    if (panes.some((p) => p.rootEl && !p.rootEl.isConnected)) {
+      renderAllToDom({ forceTopGeometry: true });
+      return;
     }
-    // 空闲非生成态完全依靠 fetch 拦截器与按需 MutationObserver 驱动，0% 待机 CPU！
+
+    const triggered = new Set();
+    for (let i = 0; i < panes.length; i++) {
+      const pane = panes[i];
+      const cid = pane.cascadeId;
+      if (!cid || triggered.has(cid)) continue;
+
+      const isGeneratingDom = Boolean(
+        pane.rootEl?.querySelector?.(
+          '[data-testid="input-cancel-button"], [data-testid="send-button-loading"]'
+        )
+      );
+      const cache = appState.sessionCaches.get(cid);
+      const hasPendingStep = cache ? hasPendingOrCompactingSteps(cache.steps) : false;
+
+      if (isGeneratingDom || hasPendingStep || !cache || cache.evictedRaw) {
+        triggered.add(cid);
+        triggerSync(cid, 90);
+      }
+    }
   }, 1800);
 
   const onVisibilityChange = () => {
@@ -334,13 +470,27 @@ function bootstrap() {
   };
 
   const onRouteChange = () => {
-    renderAllToDom();
-    const cid = detectCascadeIdFromUrl();
-    if (cid && cid !== appState.activeCascadeId) {
-      appState.activeCascadeId = cid;
-      triggerSync(cid, 30);
+    if (appState.isDisposed) return;
+    const urlCid = detectCascadeIdFromUrl();
+    lastHeartbeatUrlCid = urlCid;
+    if (!urlCid) {
+      appState.activeCascadeId = null;
+      const pop = getPopoverElement();
+      if (pop && pop.style.display === 'block' && pop.dataset.hsActiveKey !== 'quota') {
+        hidePopoverImmediate();
+      }
     }
+    renderAllToDom({ forceTopGeometry: true });
+    if (routeFollowupTimer) clearTimeout(routeFollowupTimer);
+    routeFollowupTimer = setTimeout(() => {
+      routeFollowupTimer = null;
+      if (!appState.isDisposed) {
+        renderAllToDom({ forceTopGeometry: true });
+      }
+    }, 160);
   };
+
+  const disposeSpaNav = installSpaNavigationMonitor(onRouteChange);
 
   let resizeRaf = null;
   const onWinResize = () => {
@@ -359,10 +509,8 @@ function bootstrap() {
     });
   };
 
-  // 注意：pointermove 改为仅在 Popover 显示期间由 controller 动态注册，此处不再全局常驻挂载！
+  // pointermove 与 scroll 均仅在 Popover 打开期间动态注册，此处不常驻挂载
   window.addEventListener('pointerup', onWinPointerUp, { passive: true });
-  window.addEventListener('popstate', onRouteChange, { passive: true });
-  window.addEventListener('hashchange', onRouteChange, { passive: true });
   window.addEventListener('resize', onWinResize, { passive: true });
   document.addEventListener('visibilitychange', onVisibilityChange, { passive: true });
   navigator.windowControlsOverlay?.addEventListener?.('geometrychange', onWinResize);
@@ -380,10 +528,8 @@ function bootstrap() {
     } else if (document.documentElement) {
       domObserver.observe(document.documentElement, { childList: true, subtree: true });
     }
-    const initialCid = detectCascadeIdFromUrl();
-    if (initialCid) {
-      appState.activeCascadeId = initialCid;
-      triggerSync(initialCid, 50);
+    for (const cid of appState.visibleCascadeIds) {
+      triggerSync(cid, 50);
     }
   }
 
@@ -393,21 +539,47 @@ function bootstrap() {
     start();
   }
 
-  // 注册全局控制与调试接口
+  // 注册全局控制与多面板诊断接口
   window.__AGY_HARNESS_STATS__ = {
     version: EXT_VERSION,
     instanceId: INSTANCE_ID,
-    getStats: () => appState.sessionCaches.get(detectCascadeIdFromUrl() || appState.activeCascadeId)?.computed || null,
+    getStats: (cascadeId = null) => {
+      const targetId = cascadeId || detectCascadeIdFromUrl() || appState.activeCascadeId;
+      return targetId ? appState.sessionCaches.get(targetId)?.computed || null : null;
+    },
+    getPanes: () =>
+      (appState.activePanes || []).map((p) => ({
+        paneKey: p.paneKey,
+        paneKind: p.paneKind,
+        cascadeId: p.cascadeId,
+        isSubagent: p.isSubagent,
+        resolutionSource: p.resolutionSource,
+        title: p.title,
+        hasInputBox: !!p.inputBoxEl,
+        turnCount: p.turnEls?.length || 0,
+        isGenerating: p.isGenerating,
+        stats: p.cascadeId ? appState.sessionCaches.get(p.cascadeId)?.computed || null : null
+      })),
     getSettings,
     openSettings: () => openSummaryModal('settings'),
     openSummary: () => openSummaryModal('dashboard'),
     closeSummary: closeSummaryModal,
-    refresh: (force = false) => {
-      const cid = detectCascadeIdFromUrl() || appState.activeCascadeId;
-      if (force && cid) {
-        syncCascadeData(cid, true).then(() => renderAllToDom());
+    refresh: (force = false, cascadeId = null) => {
+      const targetIds = cascadeId
+        ? [cascadeId]
+        : appState.visibleCascadeIds.size > 0
+          ? [...appState.visibleCascadeIds]
+          : appState.activeCascadeId
+            ? [appState.activeCascadeId]
+            : [];
+      if (targetIds.length === 0) {
+        renderAllToDom({ forceTopGeometry: true });
+        return;
+      }
+      if (force) {
+        Promise.all(targetIds.map((id) => syncCascadeData(id, true))).then(() => renderAllToDom());
       } else {
-        triggerSync(cid, 10);
+        targetIds.forEach((id) => triggerSync(id, 10));
       }
     },
     refreshQuota: () => fetchOfficialQuotaSummary(true),
@@ -422,6 +594,7 @@ function bootstrap() {
     unsubscribeSettings();
     clearSettingsListeners();
     disposeCrossWindow();
+    disposeSpaNav();
     disposePopoverState();
     disposeSyncScheduler();
     disposeQuotaSyncService();
@@ -431,6 +604,10 @@ function bootstrap() {
     if (domRenderTimer) {
       clearTimeout(domRenderTimer);
       domRenderTimer = null;
+    }
+    if (routeFollowupTimer) {
+      clearTimeout(routeFollowupTimer);
+      routeFollowupTimer = null;
     }
     if (resizeRaf) {
       cancelAnimationFrame(resizeRaf);
@@ -443,8 +620,6 @@ function bootstrap() {
     activeDomObserver = null;
     clearInterval(heartbeatInterval);
     window.removeEventListener('pointerup', onWinPointerUp);
-    window.removeEventListener('popstate', onRouteChange);
-    window.removeEventListener('hashchange', onRouteChange);
     window.removeEventListener('resize', onWinResize);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     navigator.windowControlsOverlay?.removeEventListener?.('geometrychange', onWinResize);
@@ -452,19 +627,22 @@ function bootstrap() {
     document.removeEventListener('keydown', onSummaryKeyDown, true);
     document.documentElement.removeEventListener('mouseleave', onDocMouseLeave);
     clearStaleWcoClearedMarks(null);
-    cleanupBottomBarHostMarks();
+    removeAllBottomBars();
     resetTopButtonCache();
-    document.getElementById(BOTTOM_BAR_ID)?.remove();
     document.getElementById(POPOVER_ID)?.remove();
     document.getElementById(TOP_BTN_ID)?.remove();
     document.getElementById(SUMMARY_BACKDROP_ID)?.remove();
     document.getElementById(STYLE_ID)?.remove();
     removeAllTurnBadges();
+    appState.activePanes = [];
+    appState.visibleCascadeIds.clear();
     delete window.__AGY_HARNESS_STATS__;
     delete window.__AGY_HARNESS_STATS_CLEANUP__;
   };
 
-  console.log(`[Antigravity Harness Stats v${EXT_VERSION}] 扩展已加载 (Alt+Shift+S 可随时打开汇总与设置)`);
+  console.log(
+    `[Antigravity Harness Stats v${EXT_VERSION}] 扩展已加载 (多面板隔离版 · Alt+Shift+S 可随时打开汇总与设置)`
+  );
 }
 
 module.exports = {

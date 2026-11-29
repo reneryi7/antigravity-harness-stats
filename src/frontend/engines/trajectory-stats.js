@@ -174,6 +174,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
         cacheReadTokens: 0,
         cacheCreationTokens: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         totalTokens: 0,
         cacheHitRate: 0,
         modelDurationSec: 0,
@@ -203,6 +204,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
         cacheReadTokens: 0,
         cacheCreationTokens: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         totalTokens: 0,
         cacheHitRate: 0,
         modelDurationSec: 0,
@@ -253,6 +255,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
   let totalCacheRead = 0;
   let totalCacheCreation = 0;
   let totalOutput = 0;
+  let totalThinkingTokens = 0;
   let totalModelDurationSec = 0;
   let totalStreamingDurationSec = 0;
   let totalStreamingOutputTokens = 0;
@@ -372,6 +375,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     totalCacheRead += cacheReadTok;
     totalCacheCreation += cacheCreateTok;
     totalOutput += outTok;
+    totalThinkingTokens += thinkingTok;
     totalModelDurationSec += stepModelDur;
 
     if (ttftSec > 0) {
@@ -477,6 +481,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
       turn.cacheReadTokens += cacheReadTok;
       turn.cacheCreationTokens += cacheCreateTok;
       turn.outputTokens += outTok;
+      turn.thinkingTokens += thinkingTok;
       turn.modelDurationSec += stepModelDur;
       turn.providerName = provider;
       turn.modelName = exactModel;
@@ -506,6 +511,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     totalCacheRead += cacheReadTok;
     totalCacheCreation += cacheCreateTok;
     totalOutput += outTok;
+    totalThinkingTokens += thinkingTok;
 
     let durSec = 0;
     const startIso = s.metadata?.startedAt || s.metadata?.createdAt;
@@ -548,6 +554,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
       turn.cacheReadTokens += cacheReadTok;
       turn.cacheCreationTokens += cacheCreateTok;
       turn.outputTokens += outTok;
+      turn.thinkingTokens += thinkingTok;
       turn.modelDurationSec += durSec;
       if (exactModel && !turn.modelVariants.includes(exactModel)) {
         turn.modelVariants.push(exactModel);
@@ -623,7 +630,11 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     const firstUsed = firstContextMeta?.estimatedTokensUsed || usedContextTokens;
     const firstUserChars = turns[0]?.userTextLen || 600;
     const estimatedFirstMsgTokens = Math.min(Math.round(firstUserChars / 3), Math.round(firstUsed * 0.35));
-    const baseOverhead = Math.max(0, Math.min(usedContextTokens, firstUsed - estimatedFirstMsgTokens));
+    // 缺少官方 tokenBreakdown 时，将启发式系统提示词+工具定义基线封顶在合理区间（36K），防止 fork 子代理或首轮大附件误把对话历史算作系统开销
+    const baseOverhead = Math.max(
+      0,
+      Math.min(usedContextTokens, firstUsed - estimatedFirstMsgTokens, 36000)
+    );
     systemPromptTokens = Math.round(baseOverhead * 0.72);
     toolDefTokens = Math.round(baseOverhead * 0.28);
   }
@@ -677,6 +688,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     cacheReadTokens: totalCacheRead,
     cacheCreationTokens: totalCacheCreation,
     outputTokens: totalOutput,
+    totalThinkingTokens,
     totalTokens: grandTotalTokens,
     cacheHitRate: globalCacheHitRate,
     usedContextTokens,
@@ -696,11 +708,17 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
   };
 }
 
+/** 判断单会话统计是否包含真实的步骤或 Token（过滤空白新建会话的 0 值占位） */
+function hasMeaningfulStats(stats) {
+  return Boolean(stats && (stats.stepsCount > 0 || stats.totalTokens > 0));
+}
+
 module.exports = {
   getCachedUserInputLen,
   getCachedToolInterval,
   getCachedPostCpStepTokens,
   findTurnForStep,
   mergeAndSumIntervalsSec,
-  computeTrajectoryStats
+  computeTrajectoryStats,
+  hasMeaningfulStats
 };
