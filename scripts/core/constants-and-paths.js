@@ -38,6 +38,9 @@ const ROAMING_APPDATA = resolveRoamingDataBase();
 const HARNESS_DATA_DIR = path.join(ROAMING_APPDATA, 'AntigravityHarnessStats');
 const ZH_PATCH_DATA_DIR = path.join(ROAMING_APPDATA, 'AntigravityChinesePatch');
 const PATCH_TXN_LOCK_FILE = path.join(os.tmpdir(), 'antigravity_patch_txn.lock');
+const LIVE_MAIN_HOOK_FILE = path.join(HARNESS_DATA_DIR, 'live_main_hook.json');
+const ZH_LIVE_MAIN_HOOK_FILE = path.join(ZH_PATCH_DATA_DIR, 'live_main_hook.json');
+const SHARED_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'antigravity_patch_relaunch_guard.json');
 
 /** 单一版本号来源：自动从仓库 package.json 或持久化目录 version.txt 读取 */
 function resolveExtVersion() {
@@ -63,7 +66,7 @@ function resolveExtVersion() {
       if (v) return v;
     }
   } catch {}
-  return '1.5.0';
+  return '1.6.0';
 }
 
 const EXT_VERSION = resolveExtVersion();
@@ -319,6 +322,10 @@ module.exports = {
   ROAMING_APPDATA,
   HARNESS_DATA_DIR,
   ZH_PATCH_DATA_DIR,
+  PATCH_TXN_LOCK_FILE,
+  LIVE_MAIN_HOOK_FILE,
+  ZH_LIVE_MAIN_HOOK_FILE,
+  SHARED_RELAUNCH_GUARD_FILE,
   sleepSync,
   withPatchTxnLock,
   hasValidAsarAtInstallDir,

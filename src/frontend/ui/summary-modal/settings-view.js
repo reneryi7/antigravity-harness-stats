@@ -76,6 +76,13 @@ function renderSettingsViewHtml() {
                   .join('')}
               </div>
             </div>
+
+            ${renderSwitchItemHtml(
+              'maskAccountIdentity',
+              '隐私保护模式（隐藏账号名称与邮箱）',
+              '适配 Antigravity v2.38 录屏与投屏场景，开启后在配额浮窗中自动隐藏当前登录账号的名称与邮箱',
+              s.maskAccountIdentity
+            )}
           </div>
         </section>
 

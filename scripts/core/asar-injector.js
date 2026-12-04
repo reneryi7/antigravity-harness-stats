@@ -7,9 +7,11 @@
 const path = require('path');
 const {
   ofs,
+  EXT_VERSION,
   MARKER_START,
   MARKER_END,
   LOCAL_APPDATA,
+  HARNESS_DATA_DIR,
   withPatchTxnLock,
   getAgPaths
 } = require('./constants-and-paths');
@@ -107,6 +109,7 @@ function buildMainProcessInjectionBlock() {
 
     const _resScriptPath = _path.join(process.resourcesPath || '', 'harness-stats.js');
     const _liveHubWcs = new Set();
+    const _extVersion = ${JSON.stringify(EXT_VERSION)};
 
     function _resolveAppDataDir() {
       if (process.platform === 'win32') {
@@ -117,6 +120,62 @@ function buildMainProcessInjectionBlock() {
         return _path.join(home, 'Library', 'Application Support', 'AntigravityHarnessStats');
       }
       return _path.join(process.env.XDG_CONFIG_HOME || _path.join(home, '.config'), 'AntigravityHarnessStats');
+    }
+
+    // 主进程运行态信标：仅在 app ready（已取得单实例锁）后写入，供守护进程与 doctor 精确校验当前实例是否加载补丁
+    function _writeLiveHookBeacon() {
+      try {
+        const dir = _resolveAppDataDir();
+        if (dir && !_fs.existsSync(dir)) _fs.mkdirSync(dir, { recursive: true });
+        let asarSize = 0;
+        let asarMtimeMs = 0;
+        try {
+          const ap = _path.join(process.resourcesPath || '', 'app.asar');
+          if (_fs.existsSync(ap)) {
+            const st = _fs.statSync(ap);
+            asarSize = st.size || 0;
+            asarMtimeMs = Math.floor(st.mtimeMs || 0);
+          }
+        } catch {}
+        const beaconPath = _path.join(dir, 'live_main_hook.json');
+        _fs.writeFileSync(
+          beaconPath,
+          JSON.stringify({
+            pid: process.pid,
+            appVersion: typeof _el.app?.getVersion === 'function' ? _el.app.getVersion() : '',
+            extVersion: _extVersion,
+            asarSize,
+            asarMtimeMs,
+            resourcesPath: process.resourcesPath || '',
+            startedAt: Date.now()
+          }),
+          'utf8'
+        );
+      } catch {}
+    }
+
+    function _clearOwnLiveHookBeacon() {
+      try {
+        const beaconPath = _path.join(_resolveAppDataDir(), 'live_main_hook.json');
+        if (!_fs.existsSync(beaconPath)) return;
+        const cur = JSON.parse(_fs.readFileSync(beaconPath, 'utf8'));
+        if (cur && Number(cur.pid) === process.pid) {
+          _fs.unlinkSync(beaconPath);
+        }
+      } catch {}
+    }
+
+    if (_el.app) {
+      try {
+        if (typeof _el.app.isReady === 'function' && _el.app.isReady()) {
+          _writeLiveHookBeacon();
+        } else if (typeof _el.app.once === 'function') {
+          _el.app.once('ready', _writeLiveHookBeacon);
+        }
+        if (typeof _el.app.once === 'function') {
+          _el.app.once('will-quit', _clearOwnLiveHookBeacon);
+        }
+      } catch {}
     }
 
     function _loadHarnessScript() {
@@ -368,10 +427,44 @@ function syncPatchedResourcesToJunctionTarget(agPaths = getAgPaths()) {
   } catch {}
 }
 
+function appendCoreAuditLog(msg) {
+  try {
+    if (!ofs.existsSync(HARNESS_DATA_DIR)) {
+      ofs.mkdirSync(HARNESS_DATA_DIR, { recursive: true });
+    }
+    const logPath = path.join(HARNESS_DATA_DIR, 'auto_heal.log');
+    if (ofs.existsSync(logPath)) {
+      const st = ofs.statSync(logPath);
+      if (st.size > 256 * 1024) {
+        const buf = ofs.readFileSync(logPath);
+        const tail = buf.subarray(Math.max(0, buf.length - 128 * 1024));
+        const nlIdx = tail.indexOf(0x0a);
+        ofs.writeFileSync(logPath, nlIdx >= 0 ? tail.subarray(nlIdx + 1) : tail);
+      }
+    }
+    ofs.appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\r\n`, 'utf8');
+  } catch {}
+}
+
+function syncHarnessStateFiles(asarPath) {
+  try {
+    if (!ofs.existsSync(asarPath)) return;
+    if (!ofs.existsSync(HARNESS_DATA_DIR)) {
+      ofs.mkdirSync(HARNESS_DATA_DIR, { recursive: true });
+    }
+    const st = ofs.statSync(asarPath);
+    const sizeStr = String(st.size);
+    const fp = `${st.size}|${Math.floor(st.mtimeMs || 0)}`;
+    ofs.writeFileSync(path.join(HARNESS_DATA_DIR, 'patched_state.txt'), sizeStr, 'utf8');
+    ofs.writeFileSync(path.join(HARNESS_DATA_DIR, 'guardian_state.txt'), sizeStr, 'utf8');
+    ofs.writeFileSync(path.join(HARNESS_DATA_DIR, 'patched_fingerprint.txt'), fp, 'utf8');
+  } catch {}
+}
+
 /**
  * 向 app.asar 无损注入三通道引导器（完整保留本地中文汉化补丁并同步状态签名）
  */
-function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths()) {
+function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths(), options = {}) {
   return withPatchTxnLock(() => {
     if (!ofs.existsSync(agPaths.asarPath)) {
       throw new Error(`未找到 app.asar: ${agPaths.asarPath}`);
@@ -391,12 +484,45 @@ function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths()) {
       ofs.writeFileSync(agPaths.deployScriptPath, extSourceCode, 'utf8');
     }
 
-    // 2. 按版本维护扩展安全备份
+    // 2. 按版本维护扩展安全备份（确保跨大版本更新后不会残留旧版本备份）
     const preInfo = inspectAsarFile(agPaths.asarPath);
-    if (!ofs.existsSync(agPaths.backupAsarPath)) {
-      ofs.copyFileSync(agPaths.asarPath, agPaths.backupAsarPath);
-    } else if (!preInfo.hasHarness && !preInfo.hasZhPatch) {
-      ofs.copyFileSync(agPaths.asarPath, agPaths.backupAsarPath);
+    let needRefreshBackup = !ofs.existsSync(agPaths.backupAsarPath);
+    if (!needRefreshBackup) {
+      if (!preInfo.hasHarness && !preInfo.hasZhPatch) {
+        needRefreshBackup = true;
+      } else if (preInfo.version) {
+        try {
+          const bakInfo = inspectAsarFile(agPaths.backupAsarPath);
+          if (!bakInfo.exists || (bakInfo.version && bakInfo.version !== preInfo.version)) {
+            needRefreshBackup = true;
+          }
+        } catch {
+          needRefreshBackup = true;
+        }
+      }
+    }
+    if (needRefreshBackup) {
+      try {
+        // 若存在同版本纯净官方原包备份 (app.asar.backup)，优先以其作为纯净基准备份
+        let usedCleanZhBak = false;
+        if (agPaths.zhBackupAsarPath && ofs.existsSync(agPaths.zhBackupAsarPath)) {
+          try {
+            const zhBak = inspectAsarFile(agPaths.zhBackupAsarPath);
+            if (
+              zhBak.exists &&
+              !zhBak.hasHarness &&
+              !zhBak.hasZhPatch &&
+              (!preInfo.version || zhBak.version === preInfo.version)
+            ) {
+              ofs.copyFileSync(agPaths.zhBackupAsarPath, agPaths.backupAsarPath);
+              usedCleanZhBak = true;
+            }
+          } catch {}
+        }
+        if (!usedCleanZhBak) {
+          ofs.copyFileSync(agPaths.asarPath, agPaths.backupAsarPath);
+        }
+      } catch {}
     }
 
     const sourceBuf = ofs.readFileSync(agPaths.asarPath);
@@ -453,6 +579,7 @@ function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths()) {
     let asarModified = false;
     let finalAsarSize = sourceBuf.length;
     const hadMainHookBefore = !!preInfo.hasHarnessMain;
+    const hadHarnessBefore = !!preInfo.hasHarness;
 
     if (modifiedMap.size > 0) {
       const newAsarBuf = buildModifiedAsarBuffer(sourceBuf, parsed, modifiedMap);
@@ -461,18 +588,35 @@ function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths()) {
       finalAsarSize = newAsarBuf.length;
     }
 
-    // 4. 若当前同时存在本地中文汉化补丁，同步更新其状态签名避免大小误判
+    // 4. 同步双方状态签名文件（避免伴生调用时 Harness 自身状态与汉化状态失配）
+    if (!options.skipStateSync) {
+      syncHarnessStateFiles(agPaths.asarPath);
+    }
     syncZhPatchStateIfPresent(agPaths.asarPath);
 
-    // 5. 若存在被动识别的待切换联接，同步最新 resources
-    syncPatchedResourcesToJunctionTarget(agPaths);
+    // 5. 若被外部伴生补丁直接回调触发，追加审计日志消除黑盒排查盲区
+    if (asarModified && !options.skipAuditLog) {
+      const sourceTag = options.auditSource || (process.env.ANTIGRAVITY_COMPANION_CALL === '1' ? '伴生协同' : null);
+      if (sourceTag) {
+        appendCoreAuditLog(
+          `[${sourceTag}] 已完成 app.asar 三通道扩展注入 (v${preInfo.version || '未知'}, size=${finalAsarSize})`
+        );
+      }
+    }
+
+    // 6. 若存在被动识别的待切换联接且未显式延后，同步最新 resources
+    if (!options.skipJunctionSync) {
+      syncPatchedResourcesToJunctionTarget(agPaths);
+    }
 
     return {
       asarSize: finalAsarSize,
       version: preInfo.version,
       hadZhPatch: preInfo.hasZhPatch,
+      hadHarnessBefore,
       hadMainHookBefore,
       asarModified,
+      scriptUpdated,
       runningWhileModified: asarModified && isAgRunning(agPaths)
     };
   });

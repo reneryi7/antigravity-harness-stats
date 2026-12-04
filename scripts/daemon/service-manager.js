@@ -9,6 +9,8 @@ const { execSync, spawn, spawnSync } = require('child_process');
 const core = require('../core');
 const {
   DAEMON_LOCK_FILE,
+  NODE_WATCHER_PID_FILE,
+  NODE_WATCHER_JS_PATH,
   AUTO_HEAL_VBS_PATH,
   UPDATE_RUNNER_VBS_PATH,
   REG_RUN_KEY,
@@ -23,6 +25,7 @@ const {
   syncFilePairs
 } = require('./state-sync');
 const { generateUpdateRunnerVbs, generateAutoHealVbs } = require('./vbs-templates');
+const { isPidAlive } = require('./node-watcher');
 
 const { ofs, HARNESS_DATA_DIR, isFileLocked } = core;
 
@@ -74,9 +77,25 @@ function isWscriptAvailable() {
   }
 }
 
+function isNodeWatcherRunning() {
+  try {
+    if (!ofs.existsSync(NODE_WATCHER_PID_FILE)) return false;
+    const pid = parseInt(ofs.readFileSync(NODE_WATCHER_PID_FILE, 'utf8').trim(), 10);
+    return isPidAlive(pid);
+  } catch {
+    return false;
+  }
+}
+
+function getActiveDaemonMode() {
+  if (process.platform !== 'win32') return 'none';
+  if (isFileLocked(DAEMON_LOCK_FILE)) return 'vbs';
+  if (isNodeWatcherRunning()) return 'node-watcher';
+  return 'none';
+}
+
 function isDaemonRunning() {
-  if (process.platform !== 'win32') return false;
-  return isFileLocked(DAEMON_LOCK_FILE);
+  return getActiveDaemonMode() !== 'none';
 }
 
 function stopRunningDaemon(includeRunner = false) {
@@ -85,13 +104,75 @@ function stopRunningDaemon(includeRunner = false) {
     const filterPattern = includeRunner
       ? '*AntigravityHarnessStats*'
       : '*AntigravityHarnessStats*harness_guardian.vbs*';
-    const psCmd = `Get-CimInstance Win32_Process -Filter "Name='wscript.exe' OR Name='cscript.exe'" | Where-Object { $_.CommandLine -like '${filterPattern}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    const psCmd = [
+      `Get-CimInstance Win32_Process -Filter "Name='wscript.exe' OR Name='cscript.exe'" | Where-Object { $_.CommandLine -like '${filterPattern}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+      `Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='Antigravity.exe'" | Where-Object { $_.CommandLine -like '*AntigravityHarnessStats*node-watcher.js*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+    ].join('; ');
     spawnSync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psCmd],
       { stdio: 'ignore', windowsHide: true, timeout: 5000 }
     );
   } catch {}
+  try {
+    if (ofs.existsSync(NODE_WATCHER_PID_FILE)) {
+      const pid = parseInt(ofs.readFileSync(NODE_WATCHER_PID_FILE, 'utf8').trim(), 10);
+      if (isPidAlive(pid)) {
+        try { process.kill(pid); } catch {}
+      }
+      ofs.unlinkSync(NODE_WATCHER_PID_FILE);
+    }
+  } catch {}
+}
+
+function resolveNodeExeForWatcher() {
+  const cands = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'),
+    path.join(core.LOCAL_APPDATA, 'Programs', 'nodejs', 'node.exe')
+  ];
+  for (const c of cands) {
+    if (ofs.existsSync(c)) return c;
+  }
+  const whereRes = spawnSync('cmd.exe', ['/d', '/c', 'where node.exe'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 3000
+  });
+  if (whereRes.status === 0 && whereRes.stdout) {
+    const first = whereRes.stdout.split(/\r?\n/)[0]?.trim();
+    if (first && ofs.existsSync(first)) return first;
+  }
+  return null;
+}
+
+function startNodeWatcherFallback() {
+  if (process.platform !== 'win32' || !ofs.existsSync(NODE_WATCHER_JS_PATH)) return false;
+  if (isNodeWatcherRunning()) return true;
+  const nodeExe = resolveNodeExeForWatcher();
+  const agExe = core.getAgPaths().agExePath;
+  const hostExe = nodeExe || (ofs.existsSync(agExe) ? agExe : null);
+  if (!hostExe) return false;
+
+  const env = { ...process.env };
+  if (!nodeExe) env.ELECTRON_RUN_AS_NODE = '1';
+  else delete env.ELECTRON_RUN_AS_NODE;
+
+  try {
+    const child = spawn(hostExe, [NODE_WATCHER_JS_PATH], {
+      cwd: HARNESS_DATA_DIR,
+      env,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    });
+    if (child && typeof child.unref === 'function') child.unref();
+  } catch {}
+
+  for (let i = 0; i < 10; i++) {
+    if (isNodeWatcherRunning()) return true;
+    core.sleepSync(120);
+  }
+  return isNodeWatcherRunning();
 }
 
 function startDaemonProcess() {
@@ -187,12 +268,43 @@ function installAutoHealService(workspaceRoot = path.resolve(__dirname, '..', '.
         if (ofs.existsSync(staleVbs)) ofs.unlinkSync(staleVbs);
       } catch {}
     }
-    appendLog('检测到当前系统未启用 VBScript 引擎 (vbscript.dll/WSH)，已自动降级为 ASAR 三通道静态引导模式');
+
+    // Win11 24H2+ 无 VBScript 自动降级为原生 Node 后台自愈守护器 (node-watcher.js)
+    stopRunningDaemon(false);
+    const nodeExe = resolveNodeExeForWatcher();
+    let taskOk = false;
+    if (nodeExe && ofs.existsSync(NODE_WATCHER_JS_PATH)) {
+      try {
+        execSync(
+          `schtasks /Create /TN "${TASK_AND_REG_NAME}" /TR "\\"${nodeExe}\\" \\"${NODE_WATCHER_JS_PATH}\\"" /SC MINUTE /MO 10 /F`,
+          { stdio: 'ignore', windowsHide: true }
+        );
+        spawnSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-WindowStyle',
+            'Hidden',
+            '-Command',
+            `Set-ScheduledTask -TaskName '${TASK_AND_REG_NAME}' -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew) | Out-Null`
+          ],
+          { stdio: 'ignore', windowsHide: true, timeout: 5000 }
+        );
+        taskOk = true;
+      } catch {}
+    }
+    const running = startNodeWatcherFallback();
+    appendLog(
+      `检测到系统未启用 VBScript 引擎，已自动切换至原生 Node 后台自愈守护 (running=${running}, schtasks=${taskOk})`
+    );
     return {
-      installed: false,
-      running: false,
-      degraded: true,
-      reason: 'wscript_unavailable'
+      installed: running || taskOk,
+      running,
+      mode: 'node-watcher',
+      taskOk,
+      degraded: !(running || taskOk),
+      reason: running || taskOk ? 'node_watcher_fallback' : 'wscript_unavailable'
     };
   }
 
@@ -250,6 +362,7 @@ function installAutoHealService(workspaceRoot = path.resolve(__dirname, '..', '.
   return {
     installed: true,
     running,
+    mode: 'vbs',
     regOk,
     taskOk,
     degraded: !running && !regOk && !taskOk
@@ -294,9 +407,12 @@ function uninstallAutoHealService() {
 
 module.exports = {
   isWscriptAvailable,
+  isNodeWatcherRunning,
+  getActiveDaemonMode,
   isDaemonRunning,
   stopRunningDaemon,
   startDaemonProcess,
+  startNodeWatcherFallback,
   installAutoHealService,
   uninstallAutoHealService
 };

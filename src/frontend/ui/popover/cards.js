@@ -1,6 +1,7 @@
 'use strict';
 
 const { appState } = require('../../core/state');
+const { getSettings } = require('../../core/settings-store');
 const {
   formatCompactTokens,
   formatExactNumber,
@@ -182,9 +183,17 @@ function renderAccountQuotaPopover(quotaVm, isRefreshing = false) {
   }
 
   const activeAcct = appState.activeAccountInfo;
-  const acctBadgeHtml = activeAcct?.displayName
-    ? `<span class="agy-hs-qpop-acct-badge" title="${escapeHtmlAttr(`当前登录账号: ${activeAcct.email || activeAcct.displayName}${activeAcct.planName ? ` (${activeAcct.planName})` : ''}`)}">${escapeHtmlAttr(activeAcct.displayName)}</span>`
-    : '';
+  const maskIdentity = !!getSettings().maskAccountIdentity;
+  let acctBadgeHtml = '';
+  if (activeAcct?.displayName || activeAcct?.email) {
+    if (maskIdentity) {
+      acctBadgeHtml = `<span class="agy-hs-qpop-acct-badge" title="已开启隐私保护模式（账号名称与邮箱已隐藏）">已隐藏</span>`;
+    } else {
+      acctBadgeHtml = `<span class="agy-hs-qpop-acct-badge" title="${escapeHtmlAttr(
+        `当前登录账号: ${activeAcct.email || activeAcct.displayName}${activeAcct.planName ? ` (${activeAcct.planName})` : ''}`
+      )}">${escapeHtmlAttr(activeAcct.displayName)}</span>`;
+    }
+  }
 
   const headerHtml = `
     <div class="agy-hs-pop-header">

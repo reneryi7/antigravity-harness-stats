@@ -13,6 +13,14 @@ const { ofs, EXT_VERSION } = core;
 
 const NO_DAEMON = process.argv.includes('--no-daemon');
 const DRY_CHECK = process.argv.includes('--dry-check');
+const NO_TOAST = process.argv.includes('--no-toast');
+
+function parsePolicyArg() {
+  const arg = process.argv.find((a) => a.startsWith('--relaunch-policy='));
+  if (!arg) return null;
+  const val = arg.slice('--relaunch-policy='.length).trim().toLowerCase();
+  return ['auto', 'notify', 'off'].includes(val) ? val : null;
+}
 
 const WORKSPACE_ROOT = path.resolve(__dirname, '..', '..');
 const FRONTEND_ENTRY_PATH = path.join(WORKSPACE_ROOT, 'src', 'frontend', 'bootstrap.js');
@@ -43,25 +51,32 @@ async function main() {
   }
   const extSourceCode = ofs.readFileSync(SOURCE_SCRIPT_PATH, 'utf8');
 
-  // [2/5] 被动系统目录联接检测与安装路径自动寻址
-  const juncRes = core.ensureProgramDirectoryJunction({ allowLiveEvict: true });
-  if (juncRes.status === 'already_junction') {
-    console.log(`[2/5] 检测到系统已有目录联接并保持完好 -> ${juncRes.target}`);
-  } else if (
-    juncRes.status === 'repaired_live' ||
-    juncRes.status === 'repaired_offline' ||
-    juncRes.status === 'repaired_missing'
-  ) {
-    console.log(`[2/5] 已自动恢复系统原有目录联接 -> ${juncRes.target}`);
-  } else if (juncRes.status === 'deferred_to_daemon') {
-    console.log(`[2/5] 已同步原有联接目标盘数据 -> ${juncRes.target}（退出客户端后自动恢复联接）`);
+  // 应用可选守护策略配置
+  const policyOverride = parsePolicyArg();
+  if (policyOverride || NO_TOAST) {
+    const patch = {};
+    if (policyOverride) patch.manualUpdateRelaunchPolicy = policyOverride;
+    if (NO_TOAST) patch.toastNotifications = false;
+    daemon.saveDaemonConfig(patch);
+  }
+  const daemonCfg = daemon.loadDaemonConfig();
+
+  // [2/5] 安装路径自动寻址（缺失目录时先秒级恢复联接，有文件则遵循 Patch-First 优先完成注入）
+  let agPaths = core.getAgPaths();
+  if (!ofs.existsSync(agPaths.asarPath)) {
+    const missingJunc = core.ensureProgramDirectoryJunction({ allowLiveEvict: true });
+    if (missingJunc.status && missingJunc.status.startsWith('repaired')) {
+      console.log(`[2/5] 已自动恢复缺失的系统目录联接 -> ${missingJunc.target}`);
+    }
+    agPaths = core.getAgPaths();
   }
 
-  const agPaths = core.getAgPaths();
   if (!ofs.existsSync(agPaths.asarPath)) {
     console.error(`\n[错误] 未能自动定位到 Antigravity 安装归档 (app.asar)！`);
     console.error(`  已尝试路径: ${agPaths.asarPath}`);
-    console.error(`  提示：请确认已安装 Google Antigravity 客户端，或设置环境变量 ANTIGRAVITY_INSTALL_DIR 指向安装目录。`);
+    console.error(
+      `  提示：请确认已安装 Google Antigravity 客户端，或设置环境变量 ANTIGRAVITY_INSTALL_DIR 指向安装目录。`
+    );
     process.exit(1);
   }
 
@@ -78,30 +93,57 @@ async function main() {
     process.exit(1);
   }
 
-  // [3/5] 本地中文汉化补丁无损协同检测 + 三通道 ASAR 引导注入
+  // [3/5] Patch-First 本地中文汉化补丁 (v3/v4) 无损协同检测 + 三通道 ASAR 原子引导注入
   const zhRes = core.healChinesePatchIfInstalled(agPaths);
-  const injectRes = core.injectHarnessIntoAsar(extSourceCode, agPaths);
+  const injectRes = core.injectHarnessIntoAsar(extSourceCode, agPaths, {
+    skipJunctionSync: true,
+    skipAuditLog: true
+  });
   const zhNote =
-    zhRes.healed || injectRes.hadZhPatch ? '（已与本地中文汉化补丁无损共存）' : '';
+    zhRes.healed || injectRes.hadZhPatch
+      ? `（已与本地中文汉化补丁${zhRes.generation ? ' ' + zhRes.generation : ''}无损共存）`
+      : '';
   const asarModeDesc = injectRes.asarModified
-    ? '已注入三通道静态引导器并重算 4MB 分块 SHA256 Integrity'
+    ? '已原子注入三通道静态引导器（含主进程运行态信标）并重算 4MB 分块 SHA256'
     : 'app.asar 静态引导已是最新（零偏移改动，已更新外置扩展脚本）';
   console.log(
     `[3/5] ${asarModeDesc} [Antigravity v${injectRes.version || '未知'}]${zhNote}`
   );
 
-  // [4/5] 部署自适应低功耗守护服务（含 VBS 禁用 / 杀软拦截无损容错降级）
+  // 后置校验/恢复系统已有目录联接（不阻塞核心补丁）
+  const juncRes = core.ensureProgramDirectoryJunction({ allowLiveEvict: true });
+  if (juncRes.status === 'already_junction') {
+    console.log(`      ✓ 检测到系统已有目录联接并保持完好 -> ${juncRes.target}`);
+  } else if (
+    juncRes.status === 'repaired_live' ||
+    juncRes.status === 'repaired_offline' ||
+    juncRes.status === 'repaired_missing'
+  ) {
+    console.log(`      ✓ 已自动恢复系统原有目录联接 -> ${juncRes.target}`);
+  } else if (juncRes.status === 'deferred_to_daemon') {
+    console.log(`      ⏳ 已同步联接目标盘数据 -> ${juncRes.target}（退出客户端后自动恢复联接）`);
+  }
+
+  // [4/5] 部署高敏低功耗自愈守护服务（兼容 VBS 守护与 Win11 无 VBS 原生 Node 守护降级）
   if (!NO_DAEMON && process.platform === 'win32') {
     const svcRes = daemon.installAutoHealService(WORKSPACE_ROOT);
+    const policyText =
+      daemonCfg.manualUpdateRelaunchPolicy === 'auto'
+        ? '手动更新冷启动自动平滑重载 + Toast 通知'
+        : daemonCfg.manualUpdateRelaunchPolicy === 'notify'
+          ? '手动更新仅后台补丁 + Toast 提醒'
+          : '仅后台补丁（关闭自动重载与通知）';
     if (svcRes.installed) {
+      const modeLabel =
+        svcRes.mode === 'node-watcher' ? '原生 Node 无 VBS 守护' : '高敏低功耗 VBS 守护 (2.5s/350ms)';
       console.log(
-        `[4/5] 已部署自适应低功耗更新自愈守护服务 (状态: ${
-          svcRes.running ? '后台静默运行中' : '已注册启动项'
-        })`
+        `[4/5] 已部署${modeLabel} (状态: ${
+          svcRes.running ? '后台静默运行中' : '已注册自启任务'
+        } · 策略: ${policyText})`
       );
     } else if (svcRes.degraded) {
       console.log(
-        `[4/5] 提示：当前系统环境限制了后台 VBS 守护 (${svcRes.reason})，已自动启用纯静态三通道引导模式（正常启动依然 100% 自动生效）`
+        `[4/5] 提示：当前系统环境限制了后台守护 (${svcRes.reason})，已启用纯静态三通道引导模式`
       );
     }
   } else {
@@ -110,8 +152,9 @@ async function main() {
     console.log('[4/5] 已采用纯静态三通道安装模式');
   }
 
-  // [5/5] 实时热生效反馈（兼容 CDP 端口热加载 & v2.35+ 主进程 watchFile 原生热推）
-  const agRunningNow = core.isAgRunning(agPaths);
+  // [5/5] 精准运行态校验与实时热生效反馈
+  const liveProc = core.inspectLiveAntigravityState(agPaths.installDir);
+  const agRunningNow = liveProc.mainRunning || core.isAgRunning(agPaths);
   const hotRes = await core.hotInjectRunningWindows(extSourceCode, {
     forceReload: true,
     alsoInjectZhIfMissing: true
@@ -124,22 +167,28 @@ async function main() {
     console.log(
       `[5/5] 已通过本地 CDP 实时热加载至 ${hotRes.injected} 个活动窗口，无需重启立即生效！`
     );
+  } else if (agRunningNow && liveProc.mainHookActive && !injectRes.asarModified) {
+    console.log(
+      `[5/5] 主进程钩子信标在线 (PID ${liveProc.mainPid})，已通过 watchFile 通道原生热推送至活动窗口（约 1~2 秒自动刷新）！`
+    );
   } else if (agRunningNow && injectRes.hadMainHookBefore && !injectRes.asarModified) {
     console.log(
       '[5/5] 已通过主进程原生热重载通道推送至当前打开的 Antigravity 窗口（约 1~2 秒自动刷新生效）！'
     );
   } else if (agRunningNow && injectRes.asarModified) {
     console.log(
-      '[5/5] 检测到首次写入三通道引导时 Antigravity 正在运行：请完全关闭并重新打开一次 Antigravity 使其永久激活生效！'
+      `[5/5] 已写入最新三通道引导（含主进程运行态信标）；当前客户端 (PID ${
+        liveProc.mainPid || '运行中'
+      }) 仍运行在旧引导镜像上，重启一次 Antigravity 即可完整激活！`
     );
   } else {
     console.log('[5/5] 全通道持久化部署就绪，现在打开 Antigravity 即可自动生效！');
   }
 
-  if (injectRes.runningWhileModified || hotRes.missingElectronNativeCount > 0) {
+  if ((agRunningNow && injectRes.asarModified) || hotRes.missingElectronNativeCount > 0) {
     console.log('');
-    console.log('💡 温馨提示：由于安装期间客户端处于打开状态并首次更新了引导头，');
-    console.log('   建议您随时重启一次 Antigravity，以完整启用主进程原生秒级热更与顶部菜单栏桥接。');
+    console.log('💡 温馨提示：由于本次安装更新了 app.asar 主进程引导头，');
+    console.log('   建议在方便时重启一次 Antigravity，以启用 v1.6.0 主进程运行态信标与后续手动更新无感自愈。');
   }
 
   const elapsed = Date.now() - startTs;

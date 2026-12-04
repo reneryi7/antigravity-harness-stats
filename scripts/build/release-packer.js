@@ -48,14 +48,18 @@ for (const file of topAllowList) {
   }
 }
 
-const FORBIDDEN_FILE_RE = /\.(log|asar|backup|zip|lock)$/i;
+const FORBIDDEN_FILE_RE = /\.(log|asar|backup|zip|lock|pid)$/i;
 const FORBIDDEN_NAME_SET = new Set([
   'junction_target.txt',
   'source_dir.txt',
   'patched_state.txt',
   'guardian_state.txt',
+  'patched_fingerprint.txt',
   'verified_cdp.txt',
   'ag_install_dir.txt',
+  'live_main_hook.json',
+  'daemon_config.json',
+  'relaunch_guard.json',
   '.DS_Store',
   'Thumbs.db'
 ]);

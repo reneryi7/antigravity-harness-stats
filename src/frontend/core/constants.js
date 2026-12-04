@@ -4,7 +4,7 @@
 const EXT_VERSION =
   typeof __AGY_HS_BUILD_VERSION__ === 'string' && __AGY_HS_BUILD_VERSION__
     ? __AGY_HS_BUILD_VERSION__
-    : '1.5.0';
+    : '1.6.0';
 
 const GLOBAL_CACHE_STORAGE_KEY = 'agy_hs_global_usage_index_v2';
 const DB_STAT_CACHE_STORAGE_KEY = 'agy_hs_db_stat_cache_v1';
@@ -35,7 +35,8 @@ const DEFAULT_USER_SETTINGS = Object.freeze({
   showSessionPill: true,       // 底栏第 2 胶囊：会话统计
   showTokenPill: true,         // 底栏第 3 胶囊：Token 用量
   showContextPill: true,       // 底栏第 4 胶囊：上下文已用
-  showTurnBadges: true         // 每轮 AI 回复底部用量与时间徽标
+  showTurnBadges: true,        // 每轮 AI 回复底部用量与时间徽标
+  maskAccountIdentity: false   // 隐私保护模式（适配 v2.38 录屏/投屏，隐藏账号名称与邮箱）
 });
 
 module.exports = {

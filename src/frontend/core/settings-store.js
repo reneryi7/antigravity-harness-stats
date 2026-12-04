@@ -27,7 +27,8 @@ function sanitizeSettings(raw) {
     showSessionPill: boolOrDefault('showSessionPill'),
     showTokenPill: boolOrDefault('showTokenPill'),
     showContextPill: boolOrDefault('showContextPill'),
-    showTurnBadges: boolOrDefault('showTurnBadges')
+    showTurnBadges: boolOrDefault('showTurnBadges'),
+    maskAccountIdentity: boolOrDefault('maskAccountIdentity')
   };
 }
 

@@ -133,6 +133,48 @@ Function GetAsarSize()
   Err.Clear
 End Function
 
+Function FormatDateCompact(dt)
+  On Error Resume Next
+  Err.Clear
+  FormatDateCompact = CStr(Year(dt)) & Right("0" & CStr(Month(dt)), 2) & Right("0" & CStr(Day(dt)), 2) & Right("0" & CStr(Hour(dt)), 2) & Right("0" & CStr(Minute(dt)), 2) & Right("0" & CStr(Second(dt)), 2)
+  Err.Clear
+End Function
+
+Function GetAsarStamp()
+  On Error Resume Next
+  Err.Clear
+  GetAsarStamp = ""
+  If fso.FileExists(asarPath) Then
+    Dim f
+    Set f = fso.GetFile(asarPath)
+    If Err.Number = 0 Then
+      GetAsarStamp = CStr(f.Size) & "|" & FormatDateCompact(f.DateLastModified)
+    End If
+  End If
+  Err.Clear
+End Function
+
+Function IsManualInstallerActive()
+  On Error Resume Next
+  Err.Clear
+  IsManualInstallerActive = False
+  Dim updExe
+  updExe = fso.BuildPath(localAppData, "antigravity-updater\\installer.exe")
+  If fso.FileExists(updExe) Then
+    If IsFileLocked(updExe) Then
+      IsManualInstallerActive = True
+      Exit Function
+    End If
+  End If
+  If fso.FileExists(uninstExe) Then
+    If IsFileLocked(uninstExe) Then
+      IsManualInstallerActive = True
+      Exit Function
+    End If
+  End If
+  Err.Clear
+End Function
+
 Sub WaitForStableAsar()
   On Error Resume Next
   Err.Clear
@@ -393,7 +435,7 @@ Sub RepairJunctionIfNeeded()
   For retry = 1 To 15
     If IsJunction(defaultAgDir) Then Exit For
     If fso.FolderExists(defaultAgDir) Then
-      shell.Run "robocopy.exe """ & defaultAgDir & """ """ & tDir & """ /E /MOVE /XF app.asar.old *.evictprobe* *.testmove /R:2 /W:1 /MT:8 /NFL /NDL /NJH /NJS", 0, True
+      shell.Run "robocopy.exe """ & defaultAgDir & """ """ & tDir & """ /E /MOVE /XF app.asar.old app.asar.old.* app.asar.tmp.* *.evictprobe* *.testmove /R:2 /W:1 /MT:8 /NFL /NDL /NJH /NJS", 0, True
       Call RemoveDirWithRenameFallback(defaultAgDir)
     End If
     If Not fso.FolderExists(defaultAgDir) Then
@@ -582,16 +624,16 @@ WScript.Quit 0
 
 /**
  * 生成后台常驻静默巡检脚本 harness_guardian.vbs
- * 性能优化：稳定健康态自动退避至 8000ms 超低功耗休眠，仅在待恢复联接或启动初期启用敏捷响应！
+ * 性能优化：稳态 2500ms 纯元数据低功耗巡检（CPU 0.00%）；感知安装包或目录变动瞬间切入 350ms 高敏战备模式！
  */
 function generateAutoHealVbs() {
-  return `' Antigravity Harness Stats v${core.EXT_VERSION} - Low-Power Adaptive Auto-Heal Guardian (harness_guardian.vbs)
+  return `' Antigravity Harness Stats v${core.EXT_VERSION} - High-Responsiveness Low-Power Auto-Heal Guardian (harness_guardian.vbs)
 Option Explicit
 On Error Resume Next
 
-Dim fso, shell, appData, localAppData, hsDir, zhDir, defaultAgDir, agDir, agInstallDirFile, asarPath, deployJsPath, stateFile, guardianStateFile, verifiedCdpFile, devToolsPortFile, junctionFile
+Dim fso, shell, appData, localAppData, hsDir, zhDir, defaultAgDir, agDir, agInstallDirFile, asarPath, deployJsPath, stateFile, guardianStateFile, verifiedCdpFile, devToolsPortFile, junctionFile, liveHookFile
 Dim lockFile, runnerLockFile, zhRunnerLockFile, vbsTxnLockFile, logFile, daemonJs, agExe, lsExeV2, lsExeV1, uninstExe
-Dim lockStream, expectedSize, guardianSize, currentSize, needHeal, targetDir, lastFailSize, failCount
+Dim lockStream, expectedSize, guardianSize, currentSize, currentStamp, lastAsarStamp, lastLiveAuditKey, needHeal, needLiveAudit, targetDir, lastFailSize, failCount
 Dim rawPortSig, normPortSig, desiredCdpSig, verifiedCdpSig, verifyFailSig, verifyFailCount
 Dim loopTarget, loopSleepMs, stableCycles
 
@@ -610,6 +652,7 @@ guardianStateFile = fso.BuildPath(hsDir, "guardian_state.txt")
 verifiedCdpFile = fso.BuildPath(hsDir, "verified_cdp.txt")
 devToolsPortFile = fso.BuildPath(appData, "Antigravity\\DevToolsActivePort")
 junctionFile = fso.BuildPath(hsDir, "junction_target.txt")
+liveHookFile = fso.BuildPath(hsDir, "live_main_hook.json")
 lockFile = fso.BuildPath(hsDir, "daemon.lock")
 runnerLockFile = fso.BuildPath(hsDir, "runner.lock")
 zhRunnerLockFile = fso.BuildPath(zhDir, "runner.lock")
@@ -618,6 +661,8 @@ logFile = fso.BuildPath(hsDir, "auto_heal.log")
 daemonJs = fso.BuildPath(hsDir, "auto-heal-daemon.js")
 lastFailSize = ""
 failCount = 0
+lastAsarStamp = ""
+lastLiveAuditKey = ""
 verifyFailSig = ""
 verifyFailCount = 0
 stableCycles = 0
@@ -645,17 +690,44 @@ Function NormalizeSig(rawText)
   Err.Clear
 End Function
 
+Function IsLiveHookOutdated()
+  On Error Resume Next
+  Err.Clear
+  IsLiveHookOutdated = False
+  If Not fso.FileExists(liveHookFile) Then
+    IsLiveHookOutdated = True
+    Exit Function
+  End If
+  If fso.FileExists(asarPath) Then
+    Dim fA, fH
+    Set fA = fso.GetFile(asarPath)
+    Set fH = fso.GetFile(liveHookFile)
+    If Err.Number = 0 Then
+      If fH.DateLastModified < fA.DateLastModified Then
+        IsLiveHookOutdated = True
+      End If
+    End If
+  End If
+  Err.Clear
+End Function
+
 Sub RunCheckCycle()
   On Error Resume Next
   Err.Clear
-  Dim healLockStream, vbsTxnStream
+  Dim healLockStream, vbsTxnStream, liveAuditKey
   If IsFileLocked(runnerLockFile) Then Exit Sub
   If IsFileLocked(zhRunnerLockFile) Then Exit Sub
   If IsFileLocked(vbsTxnLockFile) Then Exit Sub
 
   Call RefreshAgPaths()
 
-  ' Case 1: Passively restore pre-existing system Junction if overwritten by installer
+  ' High-alert backoff while manual/auto installer is actively writing files
+  If IsManualInstallerActive() Then
+    stableCycles = 0
+    Exit Sub
+  End If
+
+  ' Case 1: Only restore missing Junction immediately; defer non-empty directory migration until after Patch-First
   targetDir = ReadTextFile(junctionFile)
   If targetDir <> "" And fso.FolderExists(targetDir) Then
     If LCase(targetDir) <> LCase(defaultAgDir) Then
@@ -669,7 +741,78 @@ Sub RunCheckCycle()
         End If
         Err.Clear
         Exit Sub
-      ElseIf Not IsJunction(defaultAgDir) Then
+      End If
+    End If
+  End If
+
+  If Not IsInstallComplete() Then Exit Sub
+
+  needHeal = False
+  currentSize = GetAsarSize()
+  currentStamp = GetAsarStamp()
+  expectedSize = ReadTextFile(stateFile)
+  guardianSize = ReadTextFile(guardianStateFile)
+
+  If currentSize <> "" Then
+    If expectedSize = "" Or currentSize <> expectedSize Or guardianSize = "" Or currentSize <> guardianSize Then
+      needHeal = True
+    ElseIf lastAsarStamp <> "" And currentStamp <> "" And currentStamp <> lastAsarStamp Then
+      needHeal = True
+    End If
+  End If
+
+  If Not fso.FileExists(deployJsPath) Then
+    needHeal = True
+  End If
+
+  If needHeal Then
+    stableCycles = 0
+    If currentSize <> "" And currentSize = lastFailSize And failCount >= 8 Then
+      WScript.Sleep 6000
+    Else
+      Call WaitForStableAsar()
+      If Not IsManualInstallerActive() And Not IsFileLocked(runnerLockFile) And Not IsFileLocked(zhRunnerLockFile) And Not IsFileLocked(vbsTxnLockFile) Then
+        If IsInstallComplete() Then
+          Err.Clear
+          Set vbsTxnStream = fso.OpenTextFile(vbsTxnLockFile, 8, True)
+          If Err.Number = 0 Then
+            Call WriteVbsLog("Detected update or missing script (AsarSize=" & currentSize & "). Triggering Patch-First heal...")
+            Call RunNodeHealOnce("--live")
+            vbsTxnStream.Close
+            Err.Clear
+            expectedSize = ReadTextFile(stateFile)
+            guardianSize = ReadTextFile(guardianStateFile)
+            currentSize = GetAsarSize()
+            currentStamp = GetAsarStamp()
+            If currentSize <> "" And currentSize = expectedSize And currentSize = guardianSize And fso.FileExists(deployJsPath) Then
+              lastFailSize = ""
+              failCount = 0
+              lastAsarStamp = currentStamp
+              lastLiveAuditKey = currentStamp & "|running"
+            Else
+              If lastFailSize = currentSize Then
+                failCount = failCount + 1
+              Else
+                lastFailSize = currentSize
+                failCount = 1
+              End If
+            End If
+          End If
+        End If
+      End If
+    End If
+    Err.Clear
+    Exit Sub
+  End If
+
+  If lastAsarStamp = "" And currentStamp <> "" Then
+    lastAsarStamp = currentStamp
+  End If
+
+  ' Case 2: Post-patch Junction restoration when app is not running
+  If targetDir <> "" And fso.FolderExists(targetDir) Then
+    If LCase(targetDir) <> LCase(defaultAgDir) Then
+      If fso.FolderExists(defaultAgDir) And Not IsJunction(defaultAgDir) Then
         stableCycles = 0
         Err.Clear
         Set vbsTxnStream = fso.OpenTextFile(vbsTxnLockFile, 8, True)
@@ -692,61 +835,26 @@ Sub RunCheckCycle()
     End If
   End If
 
-  If Not IsInstallComplete() Then Exit Sub
-
-  needHeal = False
-  currentSize = GetAsarSize()
-  expectedSize = ReadTextFile(stateFile)
-  guardianSize = ReadTextFile(guardianStateFile)
-
-  If currentSize <> "" Then
-    If expectedSize = "" Or currentSize <> expectedSize Or guardianSize = "" Or currentSize <> guardianSize Then
-      needHeal = True
-    End If
-  End If
-
-  If Not fso.FileExists(deployJsPath) Then
-    needHeal = True
-  End If
-
-  If needHeal Then
-    stableCycles = 0
-    If currentSize <> "" And currentSize = lastFailSize And failCount >= 8 Then
-      WScript.Sleep 10000
-    Else
-      Call WaitForStableAsar()
-      If Not IsFileLocked(runnerLockFile) And Not IsFileLocked(zhRunnerLockFile) And Not IsFileLocked(vbsTxnLockFile) Then
-        If IsInstallComplete() Then
-          Err.Clear
-          Set vbsTxnStream = fso.OpenTextFile(vbsTxnLockFile, 8, True)
-          If Err.Number = 0 Then
-            Call WriteVbsLog("Detected update or missing script (AsarSize=" & currentSize & "). Triggering heal...")
-            Call RunNodeHealOnce("--live")
-            vbsTxnStream.Close
-            Err.Clear
-            expectedSize = ReadTextFile(stateFile)
-            guardianSize = ReadTextFile(guardianStateFile)
-            currentSize = GetAsarSize()
-            If currentSize <> "" And currentSize = expectedSize And currentSize = guardianSize And fso.FileExists(deployJsPath) Then
-              lastFailSize = ""
-              failCount = 0
-            Else
-              If lastFailSize = currentSize Then
-                failCount = failCount + 1
-              Else
-                lastFailSize = currentSize
-                failCount = 1
-              End If
-            End If
-          End If
+  ' Case 3: Cross-daemon live hook verification (catches cold-start unpatched instance even if companion patched disk first)
+  If IsAppRunning() Then
+    If IsLiveHookOutdated() Then
+      liveAuditKey = currentStamp & "|running"
+      If liveAuditKey <> lastLiveAuditKey Then
+        lastLiveAuditKey = liveAuditKey
+        Err.Clear
+        Set vbsTxnStream = fso.OpenTextFile(vbsTxnLockFile, 8, True)
+        If Err.Number = 0 Then
+          Call RunNodeHealOnce("--live")
+          vbsTxnStream.Close
         End If
+        Err.Clear
       End If
     End If
-    Err.Clear
-    Exit Sub
+  Else
+    lastLiveAuditKey = ""
   End If
 
-  ' Case 3: Optional CDP verification only when DevToolsActivePort actually exists
+  ' Case 4: Optional CDP verification only when DevToolsActivePort actually exists
   If fso.FileExists(devToolsPortFile) Then
     If IsAppRunning() Then
       rawPortSig = ReadTextFile(devToolsPortFile)
@@ -787,17 +895,20 @@ End Sub
 Call RunCheckCycle()
 
 Do
-  ' Adaptive low-power sleep: 1.8s during initial boot, backing off to 8s once stable
-  If stableCycles >= 8 Then
-    loopSleepMs = 8000
+  ' Adaptive low-power sleep: 350ms high-alert during boot/installer/update, 2500ms lightweight metadata check once stable
+  If IsManualInstallerActive() Then
+    stableCycles = 0
+    loopSleepMs = 350
+  ElseIf stableCycles >= 8 Then
+    loopSleepMs = 2500
   Else
-    loopSleepMs = 1800
+    loopSleepMs = 450
   End If
   loopTarget = ReadTextFile(junctionFile)
   If loopTarget <> "" Then
     If LCase(loopTarget) <> LCase(defaultAgDir) Then
       If Not IsJunction(defaultAgDir) And fso.FolderExists(loopTarget) Then
-        loopSleepMs = 1200
+        loopSleepMs = 600
       End If
     End If
   End If

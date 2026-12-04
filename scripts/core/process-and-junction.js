@@ -11,7 +11,7 @@
 
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const {
   ofs,
   LIVE_EVICT_PREFIX,
@@ -20,6 +20,9 @@ const {
   ROAMING_APPDATA,
   HARNESS_DATA_DIR,
   ZH_PATCH_DATA_DIR,
+  LIVE_MAIN_HOOK_FILE,
+  ZH_LIVE_MAIN_HOOK_FILE,
+  SHARED_RELAUNCH_GUARD_FILE,
   sleepSync,
   withPatchTxnLock,
   resolveAgInstallDir,
@@ -438,6 +441,8 @@ function ensureProgramDirectoryJunction(options = {}) {
             'app.asar.backup',
             'app.asar.pre-harness.backup',
             'app.asar.old',
+            'app.asar.old.*',
+            'app.asar.tmp.*',
             '*.evictprobe*',
             '*.testmove',
             '/R:1',
@@ -502,6 +507,8 @@ function ensureProgramDirectoryJunction(options = {}) {
           'app.asar.backup',
           'app.asar.pre-harness.backup',
           'app.asar.old',
+          'app.asar.old.*',
+          'app.asar.tmp.*',
           '*.evictprobe*',
           '*.testmove',
           '/R:2',
@@ -580,6 +587,370 @@ function ensureProgramDirectoryJunction(options = {}) {
   });
 }
 
+/**
+ * 读取主进程运行态信标文件 (live_main_hook.json)
+ */
+function readLiveMainHookBeacon(beaconPath = LIVE_MAIN_HOOK_FILE) {
+  try {
+    if (!beaconPath || !ofs.existsSync(beaconPath)) return null;
+    const parsed = JSON.parse(ofs.readFileSync(beaconPath, 'utf8'));
+    if (!parsed || !Number.isInteger(Number(parsed.pid)) || Number(parsed.pid) <= 0) {
+      return null;
+    }
+    return {
+      pid: Number(parsed.pid),
+      appVersion: parsed.appVersion || '',
+      extVersion: parsed.extVersion || '',
+      asarSize: Number(parsed.asarSize) || 0,
+      asarMtimeMs: Number(parsed.asarMtimeMs) || 0,
+      startedAt: Number(parsed.startedAt) || 0
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 精准检测当前运行中的 Antigravity 主进程 PID、存活时长、是否已激活主进程补丁信标，
+ * 以及是否存在正在运行的手动/自动安装包进程。
+ */
+function inspectLiveAntigravityState(installDir = resolveAgInstallDir(), options = {}) {
+  const hookBeacon =
+    options.hookBeacon !== undefined ? options.hookBeacon : readLiveMainHookBeacon(LIVE_MAIN_HOOK_FILE);
+  const zhBeacon =
+    options.zhBeacon !== undefined ? options.zhBeacon : readLiveMainHookBeacon(ZH_LIVE_MAIN_HOOK_FILE);
+
+  if (process.platform !== 'win32') {
+    return {
+      supported: false,
+      mainRunning: false,
+      mainPid: null,
+      mainStartedAt: null,
+      mainUptimeMs: null,
+      mainHookActive: false,
+      zhHookActive: false,
+      hookBeacon,
+      zhBeacon,
+      installerRunning: false,
+      installerPids: [],
+      lsAlive: false
+    };
+  }
+
+  try {
+    const agDirLower = path.resolve(installDir).toLowerCase().replace(/'/g, "''");
+    const psCmd = [
+      `$agDir = '${agDirLower}'`,
+      `$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue`,
+      `$mains = @()`,
+      `$installers = @()`,
+      `$lsAlive = $false`,
+      `$nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()`,
+      `foreach ($p in $procs) {`,
+      `  if ($p.ProcessId -eq ${process.pid}) { continue }`,
+      `  $nm = ([string]$p.Name).ToLower()`,
+      `  $ep = ([string]$p.ExecutablePath).ToLower()`,
+      `  $cmd = ([string]$p.CommandLine).ToLower()`,
+      `  if ($nm -eq 'language_server.exe' -or $nm -eq 'language_server_windows_x64.exe') {`,
+      `    if (-not $ep -or $ep.Contains($agDir)) { $lsAlive = $true }`,
+      `  } elseif ($nm -eq 'antigravity.exe') {`,
+      `    if ($cmd.Contains('--type=') -or $cmd.Contains('sidecar_sdk') -or $cmd.Contains('auto-heal-daemon.js') -or $cmd.Contains('auto_heal_daemon.js') -or $cmd.Contains('node-watcher.js') -or $cmd.Contains('src\\cli.js') -or $cmd.Contains('src/cli.js') -or $cmd.Contains('install.js') -or $cmd.Contains('uninstall.js') -or $cmd.Contains('doctor.js') -or $cmd.Contains('install_patch.js') -or $cmd.Contains('uninstall_patch.js')) {`,
+      `      continue`,
+      `    }`,
+      `    $startMs = 0`,
+      `    if ($p.CreationDate) { try { $startMs = [DateTimeOffset]::new($p.CreationDate).ToUnixTimeMilliseconds() } catch {} }`,
+      `    $mains += [PSCustomObject]@{ pid = [int]$p.ProcessId; startMs = [long]$startMs }`,
+      `  } elseif ($nm -like '*antigravity*setup*.exe' -or $nm -like 'antigravity-x64*.exe' -or $nm -like 'antigravity-arm64*.exe' -or $nm -like 'antigravityusersetup*.exe' -or $ep.Contains('antigravity-updater\\')) {`,
+      `    $installers += [int]$p.ProcessId`,
+      `  }`,
+      `}`,
+      `$mains = @($mains | Sort-Object startMs)`,
+      `[PSCustomObject]@{ nowMs = [long]$nowMs; mains = @($mains); installers = @($installers); lsAlive = $lsAlive } | ConvertTo-Json -Compress -Depth 4`
+    ].join('; ');
+
+    const out = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psCmd],
+      { encoding: 'utf8', windowsHide: true, timeout: 6000 }
+    );
+
+    if (out.status === 0 && out.stdout && out.stdout.trim()) {
+      const parsed = JSON.parse(out.stdout.trim());
+      const nowMs = Number(parsed.nowMs) || Date.now();
+      const rawMains = Array.isArray(parsed.mains)
+        ? parsed.mains
+        : parsed.mains && parsed.mains.pid
+          ? [parsed.mains]
+          : [];
+      const rawInstallers = Array.isArray(parsed.installers)
+        ? parsed.installers
+        : parsed.installers
+          ? [Number(parsed.installers)]
+          : [];
+      const primary = rawMains.length > 0 ? rawMains[0] : null;
+      const mainPid = primary ? Number(primary.pid) : null;
+      const mainStartedAt = primary && Number(primary.startMs) > 0 ? Number(primary.startMs) : null;
+      const mainUptimeMs = mainStartedAt ? Math.max(0, nowMs - mainStartedAt) : null;
+      const allMainPids = rawMains.map((m) => Number(m.pid)).filter((id) => id > 0);
+      const mainHookActive = Boolean(
+        hookBeacon && allMainPids.includes(Number(hookBeacon.pid))
+      );
+      const zhHookActive = Boolean(
+        zhBeacon && allMainPids.includes(Number(zhBeacon.pid))
+      );
+
+      return {
+        supported: true,
+        mainRunning: allMainPids.length > 0,
+        mainPid,
+        allMainPids,
+        mainStartedAt,
+        mainUptimeMs,
+        mainHookActive,
+        zhHookActive,
+        hookBeacon,
+        zhBeacon,
+        installerRunning: rawInstallers.length > 0,
+        installerPids: rawInstallers.filter((n) => Number.isInteger(n) && n > 0),
+        lsAlive: Boolean(parsed.lsAlive)
+      };
+    }
+  } catch {}
+
+  const fallbackRunning = isAgRunning(getAgPaths(installDir));
+  return {
+    supported: false,
+    mainRunning: fallbackRunning,
+    mainPid: null,
+    allMainPids: [],
+    mainStartedAt: null,
+    mainUptimeMs: null,
+    mainHookActive: false,
+    zhHookActive: false,
+    hookBeacon,
+    zhBeacon,
+    installerRunning: false,
+    installerPids: [],
+    lsAlive: fallbackRunning
+  };
+}
+
+function readSharedRelaunchGuard(guardPath = SHARED_RELAUNCH_GUARD_FILE) {
+  try {
+    if (!guardPath || !ofs.existsSync(guardPath)) return null;
+    const parsed = JSON.parse(ofs.readFileSync(guardPath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSharedRelaunchGuard(record, guardPath = SHARED_RELAUNCH_GUARD_FILE) {
+  try {
+    ofs.writeFileSync(
+      guardPath,
+      JSON.stringify({ ...record, updatedAt: Date.now() }),
+      'utf8'
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 纯函数决策矩阵：决定手动更新后面对正在运行的未补丁 Antigravity 实例采取何种动作。
+ * 返回 { action: 'none' | 'relaunch' | 'notify', reason: string }
+ */
+function evaluateManualUpdateLiveAction({
+  liveState,
+  policy = 'auto',
+  coldStartMaxUptimeMs = 90000,
+  guardInfo = null,
+  asarSize = 0,
+  asarMtimeMs = 0,
+  wasUnpatchedReset = false,
+  nowMs = Date.now(),
+  cooldownMs = 5 * 60 * 1000
+}) {
+  if (!liveState || !liveState.supported || !liveState.mainRunning || !liveState.mainPid) {
+    return { action: 'none', reason: 'app_not_running' };
+  }
+  if (liveState.mainHookActive) {
+    return { action: 'none', reason: 'main_hook_already_active' };
+  }
+  if (liveState.installerRunning) {
+    return { action: 'none', reason: 'installer_still_running' };
+  }
+  if (policy === 'off') {
+    return { action: 'none', reason: 'policy_off' };
+  }
+
+  // 防重复重启 / 重复提示护栏（共享于 Harness Stats 与中文汉化补丁之间）
+  if (guardInfo) {
+    const samePid = Number(guardInfo.handledPid) === Number(liveState.mainPid);
+    const recentSameAsar =
+      Number(guardInfo.asarSize) > 0 &&
+      Number(guardInfo.asarSize) === Number(asarSize) &&
+      nowMs - (Number(guardInfo.triggeredAt) || 0) < cooldownMs;
+    if (samePid) {
+      return { action: 'none', reason: 'pid_already_handled' };
+    }
+    if (guardInfo.action === 'relaunch' && recentSameAsar) {
+      return { action: 'none', reason: 'relaunch_cooldown_active' };
+    }
+  }
+
+  // 判定当前未补丁进程是否早于本次补丁写入（覆盖“兄弟项目刚刚抢先补好盘，自己随后醒来”的场景）
+  const patchedRecently = asarMtimeMs > 0 && nowMs - asarMtimeMs <= Math.max(coldStartMaxUptimeMs, 90000);
+  const startedBeforePatch =
+    liveState.mainStartedAt !== null &&
+    asarMtimeMs > 0 &&
+    liveState.mainStartedAt <= asarMtimeMs + 2500;
+  const triggeredByRecentUpdate = Boolean(wasUnpatchedReset || (patchedRecently && startedBeforePatch));
+
+  if (!triggeredByRecentUpdate) {
+    return { action: 'none', reason: 'no_recent_unpatched_update' };
+  }
+
+  const isColdStart =
+    liveState.mainUptimeMs !== null && liveState.mainUptimeMs <= coldStartMaxUptimeMs;
+
+  if (policy === 'auto' && isColdStart) {
+    return { action: 'relaunch', reason: 'cold_start_unpatched_after_update' };
+  }
+
+  return {
+    action: 'notify',
+    reason: isColdStart ? 'policy_notify_only' : 'long_running_instance_notify_only'
+  };
+}
+
+/**
+ * 零外部依赖发送 Windows 原生 Toast 通知（异步静默执行，绝不阻塞主流程）
+ */
+function sendWindowsToastNotification(title, body) {
+  if (process.platform !== 'win32') return false;
+  try {
+    const safeTitle = String(title || 'Antigravity Harness Stats');
+    const safeBody = String(body || '');
+    const titleB64 = Buffer.from(safeTitle, 'utf8').toString('base64');
+    const bodyB64 = Buffer.from(safeBody, 'utf8').toString('base64');
+    const psScript = [
+      `$ErrorActionPreference = 'SilentlyContinue'`,
+      `$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${titleB64}'))`,
+      `$b = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${bodyB64}'))`,
+      `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null`,
+      `[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null`,
+      `$et = [System.Security.SecurityElement]::Escape($t)`,
+      `$eb = [System.Security.SecurityElement]::Escape($b)`,
+      `$xml = New-Object Windows.Data.Xml.Dom.XmlDocument`,
+      `$xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$et</text><text>$eb</text></binding></visual></toast>")`,
+      `$toast = New-Object Windows.UI.Notifications.ToastNotification $xml`,
+      `$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'`,
+      `[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)`
+    ].join('; ');
+
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { detached: true, stdio: 'ignore', windowsHide: true }
+    );
+    if (child && typeof child.unref === 'function') child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 优雅关闭刚刚被手动安装包拉起的冷启动未补丁 Antigravity，顺手恢复目录联接并重新拉起已补丁版本
+ */
+function gracefulRelaunchAntigravity(installDir = resolveAgInstallDir(), options = {}) {
+  if (process.platform !== 'win32') return { ok: false, reason: 'unsupported_os' };
+  const agPaths = getAgPaths(installDir);
+  if (!ofs.existsSync(agPaths.agExePath)) {
+    return { ok: false, reason: 'exe_not_found' };
+  }
+
+  try {
+    // 1. 优先尝试优雅关闭主窗口（CloseMainWindow）
+    const targetPids = Array.isArray(options.mainPids) && options.mainPids.length > 0
+      ? options.mainPids.join(',')
+      : '';
+    const closeCmd = targetPids
+      ? `foreach ($id in @(${targetPids})) { $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) { $null = $p.CloseMainWindow() } }`
+      : `Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { $null = $_.CloseMainWindow() }`;
+    spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', closeCmd],
+      { stdio: 'ignore', windowsHide: true, timeout: 4000 }
+    );
+
+    // 2. 等待客户端优雅退出（最多 3.5 秒）
+    for (let i = 0; i < 14; i++) {
+      if (!isAgRunning(agPaths)) break;
+      if (i === 6) cleanupOrphanedSidecarsIfMainExited(installDir);
+      sleepSync(250);
+    }
+
+    // 3. 若冷启动空进程仍未退出，兜底清理进程树以释放可执行文件与目录锁
+    if (isAgRunning(agPaths)) {
+      cleanupOrphanedSidecarsIfMainExited(installDir);
+    }
+    if (isAgRunning(agPaths) && options.forceTerminateOnTimeout !== false) {
+      spawnSync('taskkill.exe', ['/IM', 'Antigravity.exe', '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 4000
+      });
+      spawnSync('taskkill.exe', ['/IM', 'language_server.exe', '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 3000
+      });
+      for (let i = 0; i < 16; i++) {
+        if (!isAgRunning(agPaths)) break;
+        sleepSync(200);
+      }
+    }
+
+    // 4. 借着客户端已退出的瞬间，顺手恢复被安装包冲毁的 NTFS 目录联接
+    let junctionRes = { status: 'skipped' };
+    if (!options.skipJunctionRestore) {
+      junctionRes = ensureProgramDirectoryJunction({
+        allowLiveEvict: false,
+        skipSyncIfAsarMatches: false
+      });
+    }
+
+    // 5. 清除 ELECTRON_RUN_AS_NODE 后，从 %USERPROFILE% 启动已打补丁的 Antigravity.exe
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    delete cleanEnv.ANTIGRAVITY_PATCH_NO_PAUSE;
+    delete cleanEnv.ANTIGRAVITY_COMPANION_CALL;
+
+    const finalPaths = getAgPaths(resolveAgInstallDir(true));
+    const exeToLaunch = ofs.existsSync(finalPaths.agExePath)
+      ? finalPaths.agExePath
+      : agPaths.agExePath;
+    const launchCwd = ofs.existsSync(HOME_DIR) ? HOME_DIR : path.dirname(exeToLaunch);
+
+    const child = spawn(exeToLaunch, [], {
+      cwd: launchCwd,
+      env: cleanEnv,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false
+    });
+    if (child && typeof child.unref === 'function') child.unref();
+
+    return { ok: true, junction: junctionRes, launchedExe: exeToLaunch };
+  } catch (err) {
+    return { ok: false, reason: err?.message || 'relaunch_error' };
+  }
+}
+
 module.exports = {
   isFileLocked,
   isAgRunning,
@@ -590,5 +961,12 @@ module.exports = {
   inspectAllCrossDriveLinks,
   detectAndSaveJunctionTarget,
   cleanupStaleLiveEvictDirs,
-  ensureProgramDirectoryJunction
+  ensureProgramDirectoryJunction,
+  readLiveMainHookBeacon,
+  inspectLiveAntigravityState,
+  readSharedRelaunchGuard,
+  writeSharedRelaunchGuard,
+  evaluateManualUpdateLiveAction,
+  sendWindowsToastNotification,
+  gracefulRelaunchAntigravity
 };

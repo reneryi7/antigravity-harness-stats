@@ -1,6 +1,7 @@
 'use strict';
 
 const { appState } = require('../../core/state');
+const { getSettings } = require('../../core/settings-store');
 const {
   formatCompactTokens,
   formatExactNumber,
@@ -29,7 +30,8 @@ function updateOpenPopoverInPlace(panelKey, payload, anchorEl = null, cascadeId 
   if (panelKey === 'quota') {
     const quotaVm = payload;
     const isRefreshing = !!appState.globalQuotaCache.fetchingPromise;
-    const sig = `quota:${quotaVm?.fetchedAt || 0}:${quotaVm?.pillText || ''}:${isRefreshing ? 1 : 0}:${appState.advancedExpanded.quota ? 1 : 0}:${appState.activeAccountId || ''}`;
+    const maskFlag = getSettings().maskAccountIdentity ? 1 : 0;
+    const sig = `quota:${quotaVm?.fetchedAt || 0}:${quotaVm?.pillText || ''}:${isRefreshing ? 1 : 0}:${appState.advancedExpanded.quota ? 1 : 0}:${appState.activeAccountId || ''}:${maskFlag}`;
     if (popoverEl._lastStatsSig === sig) return;
     popoverEl._lastStatsSig = sig;
 

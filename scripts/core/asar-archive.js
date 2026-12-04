@@ -4,6 +4,7 @@
 
 'use strict';
 
+const path = require('path');
 const crypto = require('crypto');
 const { ofs, MARKER_START, ASAR_BLOCK_SIZE } = require('./constants-and-paths');
 
@@ -64,6 +65,7 @@ function inspectAsarFile(asarPath) {
   if (!ofs.existsSync(asarPath)) {
     return { exists: false };
   }
+  const stat = ofs.statSync(asarPath);
   const buf = ofs.readFileSync(asarPath);
   const parsed = parseAsarBuffer(buf);
   let version = null;
@@ -75,10 +77,13 @@ function inspectAsarFile(asarPath) {
   const preloadStr = readAsarEntryText(buf, parsed, 'dist/preload.js') || '';
   const mainStr = readAsarEntryText(buf, parsed, 'dist/main.js') || '';
   const utilsStr = readAsarEntryText(buf, parsed, 'dist/utils.js') || '';
+  const mtimeMs = Math.floor(stat.mtimeMs || 0);
 
   return {
     exists: true,
     size: buf.length,
+    mtimeMs,
+    fingerprint: `${buf.length}|${mtimeMs}`,
     version,
     hasHarnessPreload: preloadStr.includes(MARKER_START),
     hasHarnessMain: mainStr.includes(MARKER_START),
@@ -153,35 +158,77 @@ function buildModifiedAsarBuffer(sourceBuf, parsedSource, modifiedTextMap) {
 }
 
 /**
- * Windows 运行态文件锁避让写入 app.asar
+ * 清理同目录中已不再被运行进程锁定的历史 app.asar.old* / app.asar.tmp* 残留文件
+ */
+function cleanupStaleAsarSideFiles(asarPath) {
+  let removed = 0;
+  try {
+    const dir = path.dirname(asarPath);
+    const base = path.basename(asarPath);
+    if (!ofs.existsSync(dir)) return 0;
+    const oldPrefix = `${base}.old`;
+    const tmpPrefix = `${base}.tmp.`;
+    for (const name of ofs.readdirSync(dir)) {
+      if (name === oldPrefix || name.startsWith(`${oldPrefix}.`) || name.startsWith(tmpPrefix)) {
+        try {
+          ofs.unlinkSync(path.join(dir, name));
+          removed++;
+        } catch {
+          // 仍被运行进程持有句柄的文件忽略，留待重启后自动清理
+        }
+      }
+    }
+  } catch {}
+  return removed;
+}
+
+/**
+ * Windows 运行态文件锁避让原子写入 app.asar：
+ * 1. 先清理历史已解锁的 .old* / .tmp* 残留；
+ * 2. 完整写入同目录唯一临时文件 app.asar.tmp.<pid>.<ts>，杜绝写半截截断损坏；
+ * 3. 使用带唯一后缀的 app.asar.old.<pid>.<ts> 避让旧句柄，彻底解决运行期连续两次写入的锁冲突；
+ * 4. 原子 rename 替换到位，失败自动无损回滚。
  */
 function writeAsarWithLockEvasion(asarPath, newAsarBuf) {
+  cleanupStaleAsarSideFiles(asarPath);
+
+  const uniqueTag = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+  const tmpPath = `${asarPath}.tmp.${uniqueTag}`;
+  const oldPath = `${asarPath}.old.${uniqueTag}`;
   let renamedOld = false;
-  const oldPath = `${asarPath}.old`;
-  if (ofs.existsSync(asarPath)) {
-    try {
-      if (ofs.existsSync(oldPath)) {
-        ofs.unlinkSync(oldPath);
-      }
-    } catch {}
-    try {
-      ofs.renameSync(asarPath, oldPath);
-      renamedOld = true;
-    } catch {
-      // 未被锁定时可直接覆盖写入
-    }
-  }
 
   try {
-    ofs.writeFileSync(asarPath, newAsarBuf);
+    ofs.writeFileSync(tmpPath, newAsarBuf);
+
+    if (ofs.existsSync(asarPath)) {
+      try {
+        ofs.renameSync(asarPath, oldPath);
+        renamedOld = true;
+      } catch {
+        // 若原文件未能重命名（非典型只读/锁情况），降级为直接覆盖写入
+      }
+    }
+
+    if (renamedOld || !ofs.existsSync(asarPath)) {
+      ofs.renameSync(tmpPath, asarPath);
+    } else {
+      ofs.writeFileSync(asarPath, newAsarBuf);
+      try {
+        ofs.unlinkSync(tmpPath);
+      } catch {}
+    }
+
     if (renamedOld) {
       try {
         ofs.unlinkSync(oldPath);
       } catch {
-        // 仍被运行进程引用，留待下次重启清理
+        // 仍被运行进程引用，留待下次重启/写入时由 cleanupStaleAsarSideFiles 自动回收
       }
     }
   } catch (err) {
+    try {
+      if (ofs.existsSync(tmpPath)) ofs.unlinkSync(tmpPath);
+    } catch {}
     if (renamedOld && ofs.existsSync(oldPath) && !ofs.existsSync(asarPath)) {
       try {
         ofs.renameSync(oldPath, asarPath);
@@ -198,5 +245,6 @@ module.exports = {
   readAsarEntryText,
   inspectAsarFile,
   buildModifiedAsarBuffer,
+  cleanupStaleAsarSideFiles,
   writeAsarWithLockEvasion
 };
