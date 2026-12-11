@@ -7,7 +7,11 @@ const {
 } = require('../core/constants');
 const { INSTANCE_ID, appState } = require('../core/state');
 const { getSettings } = require('../core/settings-store');
-const { formatCompactTokens } = require('../core/formatters');
+const {
+  formatCompactTokens,
+  formatPercent1,
+  formatTps1
+} = require('../core/formatters');
 const { ICONS } = require('../core/icons');
 const { resolveQuotaViewModel } = require('../engines/official-quota');
 const { hasMeaningfulStats } = require('../engines/trajectory-stats');
@@ -145,8 +149,10 @@ function mountOrUpdateBottomBarForPane(pane, stats, options = {}) {
   const isSubagent = pane.paneKind === 'subagent';
   const validStats = !isNewChat && hasMeaningfulStats(stats) ? stats : null;
 
-  // 方案 A：常规对话与新建页显示账号额度；子代理在同屏已有常规分屏时隐藏重复额度胶囊，单独全屏时保留
-  const allowQuotaInThisPane = !isSubagent || !options.hasPrimaryNormalPane;
+  // 常规对话默认显示账号额度；空白新建页遵循 showQuotaOnNewChat 设置；子代理在同屏已有常规分屏时隐藏重复额度胶囊，单独全屏时保留
+  const allowQuotaInThisPane = isNewChat
+    ? !!settings.showQuotaOnNewChat
+    : !isSubagent || !options.hasPrimaryNormalPane;
   const showQuota = allowQuotaInThisPane && !!settings.showQuotaPill;
   const showSession = Boolean(validStats) && !!settings.showSessionPill;
   const showToken = Boolean(validStats) && !!settings.showTokenPill;
@@ -232,10 +238,10 @@ function mountOrUpdateBottomBarForPane(pane, stats, options = {}) {
     pillQuota.style.display = 'none';
   }
 
-  // 2. 会话统计胶囊：1 轮 55 步 · 82 tok/s
+  // 2. 会话统计胶囊：1 轮 55 步 · 82.0 tok/s
   if (showSession && validStats) {
     pillSession.style.display = 'inline-flex';
-    const sessionHtml = `${ICONS.gauge}<span>${validStats.turnsCount} 轮 ${validStats.stepsCount} 步 · ${validStats.avgTps} tok/s</span>`;
+    const sessionHtml = `${ICONS.gauge}<span>${validStats.turnsCount} 轮 ${validStats.stepsCount} 步 · ${formatTps1(validStats.avgTps)}</span>`;
     if (pillSession._lastHtml !== sessionHtml) {
       pillSession.innerHTML = sessionHtml;
       pillSession._lastHtml = sessionHtml;
@@ -249,11 +255,11 @@ function mountOrUpdateBottomBarForPane(pane, stats, options = {}) {
     pillSession.style.display = 'none';
   }
 
-  // 3. Token 用量胶囊：1.3M tok · 缓存命中 81%（窄分屏自动缩写为 缓 81%）
+  // 3. Token 用量胶囊：1.3M tok · 缓存命中 81.0%（窄分屏自动缩写为 缓 81.0%）
   if (showToken && validStats) {
     pillToken.style.display = 'inline-flex';
-    const hitRateRounded = Math.round(validStats.cacheHitRate);
-    const tokenHtml = `${ICONS.database}<span>${formatCompactTokens(validStats.totalTokens, 1)} tok · <span class="agy-hs-pill-verbose">缓存命中 </span><span class="agy-hs-pill-short">缓 </span>${hitRateRounded}%</span>`;
+    const hitRateText = formatPercent1(validStats.cacheHitRate);
+    const tokenHtml = `${ICONS.database}<span>${formatCompactTokens(validStats.totalTokens, 1)} tok · <span class="agy-hs-pill-verbose">缓存命中 </span><span class="agy-hs-pill-short">缓 </span>${hitRateText}</span>`;
     if (pillToken._lastHtml !== tokenHtml) {
       pillToken.innerHTML = tokenHtml;
       pillToken._lastHtml = tokenHtml;
@@ -267,14 +273,20 @@ function mountOrUpdateBottomBarForPane(pane, stats, options = {}) {
     pillToken.style.display = 'none';
   }
 
-  // 4. 上下文已用胶囊：48%
+  // 4. 上下文已用胶囊：24.5%（可选附带简写用量 24.5% · 125.4K）
   if (showContext && validStats) {
     pillContext.style.display = 'inline-flex';
     const frac =
       validStats.maxContextTokens > 0
         ? validStats.usedContextTokens / validStats.maxContextTokens
         : 0;
-    const ctxHtml = `${ICONS.ring(frac)}<span>${validStats.contextUsedPercent}%</span>`;
+    const isEst =
+      validStats.contextSource === 'estimated' ||
+      validStats.contextSource === 'post-compact-estimated';
+    const compactPart = settings.showContextTokensInPill
+      ? ` · ${isEst ? '~' : ''}${formatCompactTokens(validStats.usedContextTokens, 1)}`
+      : '';
+    const ctxHtml = `${ICONS.ring(frac)}<span>${formatPercent1(validStats.contextUsedPercent)}${compactPart}</span>`;
     if (pillContext._lastHtml !== ctxHtml) {
       pillContext.innerHTML = ctxHtml;
       pillContext._lastHtml = ctxHtml;

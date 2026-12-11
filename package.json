@@ -1,6 +1,6 @@
 {
   "name": "antigravity-harness-stats",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "DeepSeek Harness 风格的 Google Antigravity 实时账号额度 (5h / 周额度)、多分屏/子代理独立会话统计、Token 用量监控与 24h 全局汇总扩展（零外部依赖一键安装、全场景启动与更新自愈、双主题自适应、可视化设置）",
   "main": "src/harness-stats.js",
   "scripts": {

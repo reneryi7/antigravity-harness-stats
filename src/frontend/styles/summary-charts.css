@@ -255,6 +255,138 @@
   background: rgba(59, 130, 246, 0.62);
 }
 
+.agy-hs-chart-seg-calls {
+  width: 100%;
+  background: linear-gradient(180deg, #8b5cf6, #06b6d4);
+}
+
+.agy-hs-chart-seg-rate {
+  width: 100%;
+  background: linear-gradient(180deg, #34d399, #3b82f6);
+}
+
+.agy-hs-kpi-val-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.agy-hs-delta-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1.5px 5.5px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.agy-hs-delta-badge.is-good {
+  color: light-dark(#047857, #34d399);
+  background: color-mix(in oklab, #10b981 13%, transparent);
+}
+
+.agy-hs-delta-badge.is-bad {
+  color: light-dark(#b91c1c, #f87171);
+  background: color-mix(in oklab, #ef4444 13%, transparent);
+}
+
+.agy-hs-delta-badge.is-flat {
+  color: var(--muted-foreground, #8b949e);
+  background: color-mix(in srgb, var(--foreground, #8b949e) 8%, transparent);
+}
+
+.agy-hs-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 7px 20px;
+  border-bottom: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 9%, transparent);
+  background: color-mix(in srgb, var(--foreground, #8b949e) 2.5%, transparent);
+}
+
+.agy-hs-filter-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.agy-hs-filter-label {
+  font-size: 11px;
+  color: var(--muted-foreground, #8b949e);
+  margin-right: 2px;
+}
+
+.agy-hs-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 12%, transparent);
+  background: color-mix(in srgb, var(--foreground, #8b949e) 4%, transparent);
+  color: var(--muted-foreground, #8b949e);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.agy-hs-filter-chip:hover {
+  color: var(--foreground, #e6edf3);
+  border-color: color-mix(in srgb, var(--foreground, #8b949e) 22%, transparent);
+}
+
+.agy-hs-filter-chip.active {
+  color: light-dark(#1d4ed8, #93c5fd);
+  background: color-mix(in oklab, #3b82f6 14%, transparent);
+  border-color: color-mix(in oklab, #3b82f6 34%, transparent);
+  font-weight: 500;
+}
+
+.agy-hs-mini-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--foreground, #8b949e) 6%, transparent);
+}
+
+.agy-hs-mini-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground, #8b949e);
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.agy-hs-mini-seg-btn:hover {
+  color: var(--foreground, #e6edf3);
+}
+
+.agy-hs-mini-seg-btn.active {
+  color: var(--foreground, #e6edf3);
+  background: color-mix(in srgb, var(--foreground, #8b949e) 15%, transparent);
+  font-weight: 600;
+}
+
+.agy-hs-rank-clickable {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  color: inherit;
+}
+
+.agy-hs-rank-clickable.is-selected {
+  border-color: color-mix(in oklab, #3b82f6 48%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, #3b82f6 28%, transparent);
+}
+
 .agy-hs-chart-axis {
   display: flex;
   justify-content: space-between;

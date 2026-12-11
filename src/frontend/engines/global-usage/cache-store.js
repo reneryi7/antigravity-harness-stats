@@ -28,14 +28,14 @@ function loadGlobalIndexCache() {
       const raw = localStorage.getItem(GLOBAL_CACHE_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.v === 2 && parsed.convs && typeof parsed.convs === 'object') {
+        if (parsed && parsed.v === 3 && parsed.convs && typeof parsed.convs === 'object') {
           appState.globalIndexCache = parsed;
           return appState.globalIndexCache;
         }
       }
     }
   } catch {}
-  appState.globalIndexCache = { v: 2, convs: {} };
+  appState.globalIndexCache = { v: 3, convs: {} };
   return appState.globalIndexCache;
 }
 
@@ -150,7 +150,7 @@ function clearGlobalIndexCache() {
     clearTimeout(dbStatSaveTimer);
     dbStatSaveTimer = null;
   }
-  appState.globalIndexCache = { v: 2, convs: {} };
+  appState.globalIndexCache = { v: 3, convs: {} };
   appState.dbStatCache = {};
   appState.discoverConvsCache = { list: null, fastMode: true, fetchedAt: 0 };
   try {

@@ -1,12 +1,50 @@
 'use strict';
 
 const {
+  roundTo1,
+  formatPercent1,
   fastParseIsoMs,
   formatCountdownZh,
   formatResetClockZh,
   formatResetFullZh
 } = require('../core/formatters');
 const { getSettings } = require('../core/settings-store');
+
+/** 从 GetCascadeModelConfigData 响应中提取各模型声明的最大上下文窗口上限 */
+function extractModelContextLimits(modelCfgResp) {
+  const limits = {};
+  const clientConfigs = modelCfgResp?.clientModelConfigs;
+  if (!Array.isArray(clientConfigs)) return limits;
+  for (const cfg of clientConfigs) {
+    if (!cfg || typeof cfg !== 'object') continue;
+    const rawLimit =
+      cfg.maxContextTokens ??
+      cfg.contextWindowSize ??
+      cfg.contextWindowTokens ??
+      cfg.maxInputTokens ??
+      cfg.capabilities?.maxContextTokens ??
+      cfg.modelOrAlias?.maxContextTokens ??
+      cfg.maxTokens;
+    const limit = Number(rawLimit);
+    if (!Number.isFinite(limit) || limit < 8000) continue;
+    const roundedLimit = Math.round(limit);
+    const keys = [
+      cfg.modelOrAlias?.model,
+      cfg.modelOrAlias?.alias,
+      cfg.modelId,
+      cfg.label,
+      typeof cfg.label === 'string' ? cfg.label.replace(/\s*\([^()]+\)\s*$/, '').trim() : ''
+    ];
+    for (const rawKey of keys) {
+      if (!rawKey || typeof rawKey !== 'string') continue;
+      const norm = rawKey.trim().toLowerCase();
+      if (!norm) continue;
+      limits[norm] = roundedLimit;
+      limits[norm.replace(/\s+/g, '-')] = roundedLimit;
+    }
+  }
+  return limits;
+}
 
 /** 提取单个 QuotaSummaryBucket 或扁平配额项的指标 */
 function extractQuotaBucketItem(b, fallbackLabel = '') {
@@ -201,7 +239,7 @@ function resolveQuotaViewModel(quotaData, options = {}) {
     return {
       loaded: false,
       hasGroups: false,
-      pillText: '5h --%',
+      pillText: '5h --.-%',
       pillFraction: 1,
       statusLevel: 'normal',
       bucket5h: null,
@@ -217,7 +255,7 @@ function resolveQuotaViewModel(quotaData, options = {}) {
     return {
       loaded: true,
       hasGroups: false,
-      pillText: '5h 100%',
+      pillText: '5h 100.0%',
       pillFraction: 1,
       statusLevel: 'normal',
       bucket5h: null,
@@ -235,8 +273,8 @@ function resolveQuotaViewModel(quotaData, options = {}) {
       : Number.isFinite(rawFrac)
         ? Math.max(0, Math.min(1, rawFrac))
         : 1;
-    const pct = Math.round(frac * 100);
-    const usedPct = Math.max(0, Math.min(100, 100 - pct));
+    const pct = roundTo1(frac * 100);
+    const usedPct = roundTo1(Math.max(0, Math.min(100, 100 - pct)));
     const textAll = `${g.id || ''} ${g.displayName || ''} ${g.window || ''} ${g.description || ''}`.toLowerCase();
     const winHaystack = `${g.window || ''} ${g.displayName || ''} ${g.description || ''}`;
 
@@ -309,18 +347,18 @@ function resolveQuotaViewModel(quotaData, options = {}) {
   const bucketWeekly = pickPrimaryWindowBucket(basePool.filter((x) => x.isWeeklyWindow));
   const primary = bucket5h || bucketWeekly || pickPrimaryWindowBucket(basePool);
 
-  // 底栏简洁文案：仅显示 5h 与周额度，不再展示各模型名称
+  // 底栏简洁文案：仅显示 5h 与周额度，统一强制保留一位小数
   let pillText;
   if (bucket5h && bucketWeekly) {
-    pillText = `5h ${bucket5h.remainingPercent}% · 周 ${bucketWeekly.remainingPercent}%`;
+    pillText = `5h ${formatPercent1(bucket5h.remainingPercent)} · 周 ${formatPercent1(bucketWeekly.remainingPercent)}`;
   } else if (bucket5h) {
-    pillText = `5h ${bucket5h.remainingPercent}%`;
+    pillText = `5h ${formatPercent1(bucket5h.remainingPercent)}`;
   } else if (bucketWeekly) {
-    pillText = `周 ${bucketWeekly.remainingPercent}%`;
+    pillText = `周 ${formatPercent1(bucketWeekly.remainingPercent)}`;
   } else if (primary) {
-    pillText = `额度 ${primary.remainingPercent}%`;
+    pillText = `额度 ${formatPercent1(primary.remainingPercent)}`;
   } else {
-    pillText = '5h 100%';
+    pillText = '5h 100.0%';
   }
 
   const activeStatuses = [];
@@ -344,6 +382,7 @@ function resolveQuotaViewModel(quotaData, options = {}) {
 }
 
 module.exports = {
+  extractModelContextLimits,
   extractQuotaBucketItem,
   normalizeOfficialQuotaGroups,
   resolveQuotaViewModel

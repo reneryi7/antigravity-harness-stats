@@ -66,7 +66,7 @@ function resolveExtVersion() {
       if (v) return v;
     }
   } catch {}
-  return '1.6.0';
+  return '1.7.0';
 }
 
 const EXT_VERSION = resolveExtVersion();

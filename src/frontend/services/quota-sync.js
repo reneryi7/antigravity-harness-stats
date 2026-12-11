@@ -8,7 +8,10 @@ const {
 } = require('../core/cross-window-sync');
 const { callLsRpc } = require('./rpc-client');
 const { isDocumentHidden } = require('./sync-scheduler');
-const { normalizeOfficialQuotaGroups } = require('../engines/official-quota');
+const {
+  extractModelContextLimits,
+  normalizeOfficialQuotaGroups
+} = require('../engines/official-quota');
 const {
   extractAccountInfoFromResponses,
   observeCurrentAccount
@@ -82,6 +85,12 @@ async function fetchOfficialQuotaSummary(force = false) {
         return globalQuotaCache.data;
       }
       const groups = normalizeOfficialQuotaGroups(resp, modelCfgResp);
+      if (modelCfgResp) {
+        const limits = extractModelContextLimits(modelCfgResp);
+        for (const [k, v] of Object.entries(limits)) {
+          appState.modelContextLimits.set(k, v);
+        }
+      }
       const fetchedAt = Date.now();
       const nextData = {
         groups,

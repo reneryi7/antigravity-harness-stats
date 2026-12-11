@@ -188,7 +188,7 @@ async function main() {
   if ((agRunningNow && injectRes.asarModified) || hotRes.missingElectronNativeCount > 0) {
     console.log('');
     console.log('💡 温馨提示：由于本次安装更新了 app.asar 主进程引导头，');
-    console.log('   建议在方便时重启一次 Antigravity，以启用 v1.6.0 主进程运行态信标与后续手动更新无感自愈。');
+    console.log(`   建议在方便时重启一次 Antigravity，以启用 v${EXT_VERSION} 主进程运行态信标与后续手动更新无感自愈。`);
   }
 
   const elapsed = Date.now() - startTs;

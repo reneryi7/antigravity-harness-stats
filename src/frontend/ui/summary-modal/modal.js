@@ -9,6 +9,9 @@ const {
 const {
   formatCompactTokens,
   formatExactNumber,
+  formatFixed1,
+  formatPercent1,
+  formatTps1,
   formatDurationZh,
   formatDateTimeLocalInput,
   formatRangeTimeCompact,
@@ -16,6 +19,10 @@ const {
   escapeHtmlAttr
 } = require('../../core/formatters');
 const { ICONS } = require('../../core/icons');
+const {
+  loadAccountUsageStore,
+  listKnownAccounts
+} = require('../../engines/account-usage');
 const {
   aggregateGlobalStatsForRange,
   clearGlobalIndexCache
@@ -53,12 +60,64 @@ function fallbackCopyText(text) {
   } catch {}
 }
 
+/** 构造汇总聚合过滤选项（联动多账号筛选、工作区下钻与上期环比） */
+function getSummaryFilterOpts(includePreviousPeriod = false) {
+  const summaryState = appState.summaryState;
+  const store = loadAccountUsageStore();
+  return {
+    accountFilterId: summaryState.accountFilterId || '',
+    workspaceFilter: summaryState.workspaceFilter || '',
+    convAccountMap: store?.convAccountMap || null,
+    includePreviousPeriod
+  };
+}
+
+/** 渲染与上一等长时段的环比变化徽标（强制保留一位小数） */
+function renderDeltaBadgeHtml(current, previous, options = {}) {
+  const { mode = 'rel', lowerIsBetter = false, hasPrevData = true } = options;
+  if (!hasPrevData) return '';
+  const cur = Number(current) || 0;
+  const prev = Number(previous) || 0;
+  if (mode === 'rel' && prev <= 0) return '';
+  const diff = mode === 'pp' ? cur - prev : ((cur - prev) / prev) * 100;
+  if (!Number.isFinite(diff)) return '';
+  const absDiff = Math.abs(diff);
+  let cls = 'is-flat';
+  if (absDiff >= 0.05) {
+    const isPositiveGood = !lowerIsBetter;
+    const isGood = diff > 0 ? isPositiveGood : !isPositiveGood;
+    cls = isGood ? 'is-good' : 'is-bad';
+  }
+  const text = mode === 'pp' ? `${formatFixed1(diff, true)}pp` : formatPercent1(diff, { clamp: false, signed: true });
+  const tip =
+    mode === 'pp'
+      ? `较上一等长时段 ${formatFixed1(diff, true)} 个百分点（上期 ${formatPercent1(prev)}）`
+      : `较上一等长时段 ${formatPercent1(diff, { clamp: false, signed: true })}`;
+  return `<span class="agy-hs-delta-badge ${cls}" title="${escapeHtmlAttr(tip)}">${text}</span>`;
+}
+
+/** 解析筛选栏中的多账号展示标签（严格遵守隐私保护模式） */
+function resolveAccountChipLabel(acctId, idx, knownAccounts, maskIdentity) {
+  if (maskIdentity) return `账号 ${idx + 1}`;
+  const matched = knownAccounts.find((a) => a.id === acctId);
+  if (matched?.displayName) return matched.displayName;
+  return acctId.length > 14 ? `${acctId.slice(0, 12)}…` : acctId;
+}
+
 /** 复制当前选定时间段的 Markdown 使用汇总报告 */
 function copySummaryMarkdown() {
   const summaryState = appState.summaryState;
   const bounds = getActiveRangeBounds();
-  const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs);
-  const mdText = buildSummaryMarkdownReport(stats, bounds);
+  const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(false));
+  const maskIdentity = !!getSettings().maskAccountIdentity;
+  const mdText = buildSummaryMarkdownReport(stats, bounds, {
+    workspaceFilter: summaryState.workspaceFilter || '',
+    accountLabel: summaryState.accountFilterId
+      ? maskIdentity
+        ? '已隐藏账号'
+        : summaryState.accountFilterId
+      : ''
+  });
 
   const finishCopyFeedback = () => {
     summaryState.copySuccess = true;
@@ -100,7 +159,7 @@ function updateHeatmapInspectorInPlace(dayKey) {
   if (!inspector) return;
 
   const bounds = getActiveRangeBounds();
-  const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs);
+  const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(false));
   const dayObj = (stats.dailySeries || []).find((d) => d.dayKey === dayKey);
   inspector.innerHTML = renderHeatmapInspectorInnerHtml(dayObj);
 }
@@ -115,7 +174,7 @@ function renderSummaryModalContent() {
   const bounds = getActiveRangeBounds();
   const stats = isSettingsTab
     ? null
-    : aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs);
+    : aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(true));
 
   const presets = [
     { key: '24h', label: '最近 24h' },
@@ -144,10 +203,46 @@ function renderSummaryModalContent() {
       </div>`
       : '';
 
+  let filterBarHtml = '';
   let bodyInnerHtml = '';
   if (isSettingsTab) {
     bodyInnerHtml = renderSettingsViewHtml();
   } else {
+    const knownAccounts = listKnownAccounts();
+    const accountIdPool = [
+      ...new Set([
+        ...knownAccounts.map((a) => a.id),
+        ...(stats.availableAccountIds || []),
+        ...(summaryState.accountFilterId ? [summaryState.accountFilterId] : [])
+      ])
+    ];
+    const showAccountFilter = accountIdPool.length > 1 || Boolean(summaryState.accountFilterId);
+    if (showAccountFilter || summaryState.workspaceFilter) {
+      const maskIdentity = !!getSettings().maskAccountIdentity;
+      const acctChipsHtml = showAccountFilter
+        ? `<div class="agy-hs-filter-group">
+            <span class="agy-hs-filter-label">账号</span>
+            <button type="button" class="agy-hs-filter-chip ${!summaryState.accountFilterId ? 'active' : ''}" data-hs-account-filter="">全部</button>
+            ${accountIdPool
+              .map((aid, idx) => {
+                const lbl = resolveAccountChipLabel(aid, idx, knownAccounts, maskIdentity);
+                return `<button type="button" class="agy-hs-filter-chip ${summaryState.accountFilterId === aid ? 'active' : ''}" data-hs-account-filter="${escapeHtmlAttr(aid)}" title="${escapeHtmlAttr(maskIdentity ? lbl : aid)}">${escapeHtmlAttr(lbl)}</button>`;
+              })
+              .join('')}
+          </div>`
+        : '';
+      const wsChipHtml = summaryState.workspaceFilter
+        ? `<div class="agy-hs-filter-group">
+            <span class="agy-hs-filter-label">工作区</span>
+            <button type="button" class="agy-hs-filter-chip active" data-hs-clear-workspace="1" title="点击清除工作区筛选">
+              <span>${escapeHtmlAttr(summaryState.workspaceFilter)}</span>
+              <span aria-hidden="true">×</span>
+            </button>
+          </div>`
+        : '';
+      filterBarHtml = `<div class="agy-hs-filter-bar">${acctChipsHtml}${wsChipHtml}</div>`;
+    }
+
     const totalTokSafe = Math.max(1, stats.totalTokens);
     const inUncachedPct = (stats.uncachedInputTokens / totalTokSafe) * 100;
     const inCacheReadPct = (stats.cacheReadTokens / totalTokSafe) * 100;
@@ -157,15 +252,28 @@ function renderSummaryModalContent() {
       stats.uncachedInputTokens + stats.cacheReadTokens + stats.cacheCreationTokens;
     const showHeatmap =
       summaryState.preset === '30d' || (summaryState.preset === 'custom' && bounds.spanDays >= 14);
+    const prev = stats.previousPeriod;
+    const hasPrevTok = Boolean(prev && prev.totalTokens > 0);
+    const tokDeltaHtml = renderDeltaBadgeHtml(stats.totalTokens, prev?.totalTokens, { mode: 'rel', hasPrevData: hasPrevTok });
+    const cacheDeltaHtml = renderDeltaBadgeHtml(stats.cacheHitRate, prev?.cacheHitRate, { mode: 'pp', hasPrevData: hasPrevTok && stats.totalTokens > 0 });
+    const ttftDeltaHtml = renderDeltaBadgeHtml(stats.avgTtftSec, prev?.avgTtftSec, { mode: 'rel', lowerIsBetter: true, hasPrevData: Boolean(prev && prev.avgTtftSec > 0 && stats.avgTtftSec > 0) });
+    const tpsDeltaHtml = renderDeltaBadgeHtml(stats.avgTps, prev?.avgTps, { mode: 'rel', lowerIsBetter: false, hasPrevData: Boolean(prev && prev.avgTps > 0 && stats.avgTps > 0) });
+    const reqHeadTip =
+      stats.totalFailedCalls > 0
+        ? `另检测到 ${stats.totalFailedCalls} 次空输出/失败重试，已从均耗与 TTFT 中剔除`
+        : '区间内产生 Token 的有效模型推理次数';
 
     bodyInnerHtml = `
       <div class="agy-hs-kpi-grid">
         <div class="agy-hs-kpi-card agy-hs-kpi-accent-purple">
           <div class="agy-hs-kpi-head">
             <span>时段 Token 总用量</span>
-            <span>${stats.totalCalls} 次请求</span>
+            <span title="${escapeHtmlAttr(reqHeadTip)}">${stats.totalCalls} 次请求${stats.totalFailedCalls > 0 ? ` · ${stats.totalFailedCalls} 重试` : ''}</span>
           </div>
-          <div class="agy-hs-kpi-val">${formatCompactTokens(stats.totalTokens, 2)}</div>
+          <div class="agy-hs-kpi-val-row">
+            <div class="agy-hs-kpi-val">${formatCompactTokens(stats.totalTokens, 1)}</div>
+            ${tokDeltaHtml}
+          </div>
           <div class="agy-hs-kpi-sub">
             <span>精确: ${formatExactNumber(stats.totalTokens)} tok</span>
           </div>
@@ -188,8 +296,11 @@ function renderSummaryModalContent() {
             <span>总体缓存率</span>
             <span>Prompt 复用</span>
           </div>
-          <div class="agy-hs-kpi-val" style="color:#3b82f6;">${stats.cacheHitRate.toFixed(1)}%</div>
-          <div class="agy-hs-kpi-sub">
+          <div class="agy-hs-kpi-val-row">
+            <div class="agy-hs-kpi-val" style="color:#3b82f6;">${formatPercent1(stats.cacheHitRate)}</div>
+            ${cacheDeltaHtml}
+          </div>
+          <div class="agy-hs-kpi-sub" title="Token 加权公式: 缓存读取 / (未缓存输入 + 缓存读取 + 缓存写入)">
             <span>复用 ${formatCompactTokens(stats.cacheReadTokens, 1)} / 总入 ${formatCompactTokens(totalInputTok, 1)}</span>
           </div>
           <div class="agy-hs-kpi-bar">
@@ -208,9 +319,12 @@ function renderSummaryModalContent() {
             <span>TTFT 首字延迟</span>
             <span>响应分布</span>
           </div>
-          <div class="agy-hs-kpi-val">${formatLatencySec(stats.avgTtftSec)}</div>
+          <div class="agy-hs-kpi-val-row">
+            <div class="agy-hs-kpi-val">${formatLatencySec(stats.avgTtftSec)}</div>
+            ${ttftDeltaHtml}
+          </div>
           <div class="agy-hs-kpi-sub">
-            <span>平均首 Token 响应耗时</span>
+            <span>平均首 Token 响应耗时 (R-7 分位)</span>
           </div>
           <div class="agy-hs-kpi-mini-grid" style="margin-top:auto;">
             <div class="agy-hs-kpi-mini-item">P50 <strong>${formatLatencySec(stats.p50TtftSec)}</strong></div>
@@ -223,17 +337,20 @@ function renderSummaryModalContent() {
         <div class="agy-hs-kpi-card agy-hs-kpi-accent-violet">
           <div class="agy-hs-kpi-head">
             <span>生成吞吐与耗时</span>
-            <span>流式速度</span>
+            <span>${stats.tpsIsEndToEnd ? '端到端速率' : '流式速度'}</span>
           </div>
-          <div class="agy-hs-kpi-val" style="color:#c02fe9;">${stats.avgTps > 0 ? `${stats.avgTps} tok/s` : formatLatencySec(stats.avgReqDurSec)}</div>
+          <div class="agy-hs-kpi-val-row">
+            <div class="agy-hs-kpi-val" style="color:#c02fe9;">${stats.avgTps > 0 ? formatTps1(stats.avgTps) : formatLatencySec(stats.avgReqDurSec)}</div>
+            ${tpsDeltaHtml}
+          </div>
           <div class="agy-hs-kpi-sub">
-            <span>平均流式生成速率 (TPS)</span>
+            <span>${stats.tpsIsEndToEnd ? '平均端到端输出速率 (含 TTFT)' : '平均流式生成速率 (TPS)'}</span>
           </div>
           <div class="agy-hs-kpi-mini-grid" style="margin-top:auto;">
             <div class="agy-hs-kpi-mini-item">单次均耗 <strong>${formatLatencySec(stats.avgReqDurSec)}</strong></div>
-            <div class="agy-hs-kpi-mini-item">累计耗时 <strong>${formatDurationZh(stats.totalModelDurationSec, true)}</strong></div>
+            <div class="agy-hs-kpi-mini-item">累计耗时 <strong>${formatDurationZh(stats.totalModelDurationSec)}</strong></div>
             <div class="agy-hs-kpi-mini-item">总输出 <strong>${formatCompactTokens(stats.outputTokens, 1)}</strong></div>
-            <div class="agy-hs-kpi-mini-item">思考占比 <strong>${stats.thinkingSharePercent.toFixed(1)}%</strong></div>
+            <div class="agy-hs-kpi-mini-item">思考占比 <strong>${formatPercent1(stats.thinkingSharePercent)}</strong></div>
           </div>
         </div>
       </div>
@@ -241,7 +358,7 @@ function renderSummaryModalContent() {
       ${showHeatmap ? renderHeatmapPanelHtml(stats) : ''}
       ${renderTrendPanelHtml(stats, bounds)}
       ${renderModelsPanelHtml(stats)}
-      ${renderInsightsPanelHtml(stats)}
+      ${renderInsightsPanelHtml(stats, summaryState.workspaceFilter || '')}
     `;
   }
 
@@ -302,6 +419,7 @@ function renderSummaryModalContent() {
       </div>
     </header>
     ${customBarHtml}
+    ${filterBarHtml}
     <div class="agy-hs-m-body" id="agy-hs-m-body">${bodyInnerHtml}</div>
   `;
 
@@ -493,6 +611,44 @@ function ensureSummaryModal() {
       return;
     }
 
+    const trendMetricBtn = e.target.closest?.('[data-hs-trend-metric]');
+    if (trendMetricBtn) {
+      const m = trendMetricBtn.getAttribute('data-hs-trend-metric');
+      if ((m === 'tokens' || m === 'calls' || m === 'cache') && summaryState.trendMetric !== m) {
+        summaryState.trendMetric = m;
+        renderSummaryModalContent();
+      }
+      return;
+    }
+
+    const acctFilterBtn = e.target.closest?.('[data-hs-account-filter]');
+    if (acctFilterBtn) {
+      const nextAcct = acctFilterBtn.getAttribute('data-hs-account-filter') || '';
+      if (summaryState.accountFilterId !== nextAcct) {
+        summaryState.accountFilterId = nextAcct;
+        summaryState.selectedDayKey = null;
+        renderSummaryModalContent();
+      }
+      return;
+    }
+
+    const wsFilterBtn = e.target.closest?.('[data-hs-workspace-filter]');
+    if (wsFilterBtn) {
+      const targetWs = wsFilterBtn.getAttribute('data-hs-workspace-filter') || '';
+      summaryState.workspaceFilter = summaryState.workspaceFilter === targetWs ? '' : targetWs;
+      summaryState.selectedDayKey = null;
+      renderSummaryModalContent();
+      return;
+    }
+
+    const clearWsBtn = e.target.closest?.('[data-hs-clear-workspace]');
+    if (clearWsBtn) {
+      summaryState.workspaceFilter = '';
+      summaryState.selectedDayKey = null;
+      renderSummaryModalContent();
+      return;
+    }
+
     const dayCell = e.target.closest?.('[data-hs-day-key]');
     if (dayCell) {
       const dayKey = dayCell.getAttribute('data-hs-day-key');
@@ -548,6 +704,44 @@ function ensureSummaryModal() {
   });
 
   modal.addEventListener('mouseover', (e) => {
+    const trendMetricBtn = e.target.closest?.('[data-hs-trend-metric]');
+    if (trendMetricBtn) {
+      const m = trendMetricBtn.getAttribute('data-hs-trend-metric');
+      if ((m === 'tokens' || m === 'calls' || m === 'cache') && summaryState.trendMetric !== m) {
+        summaryState.trendMetric = m;
+        renderSummaryModalContent();
+      }
+      return;
+    }
+
+    const acctFilterBtn = e.target.closest?.('[data-hs-account-filter]');
+    if (acctFilterBtn) {
+      const nextAcct = acctFilterBtn.getAttribute('data-hs-account-filter') || '';
+      if (summaryState.accountFilterId !== nextAcct) {
+        summaryState.accountFilterId = nextAcct;
+        summaryState.selectedDayKey = null;
+        renderSummaryModalContent();
+      }
+      return;
+    }
+
+    const wsFilterBtn = e.target.closest?.('[data-hs-workspace-filter]');
+    if (wsFilterBtn) {
+      const targetWs = wsFilterBtn.getAttribute('data-hs-workspace-filter') || '';
+      summaryState.workspaceFilter = summaryState.workspaceFilter === targetWs ? '' : targetWs;
+      summaryState.selectedDayKey = null;
+      renderSummaryModalContent();
+      return;
+    }
+
+    const clearWsBtn = e.target.closest?.('[data-hs-clear-workspace]');
+    if (clearWsBtn) {
+      summaryState.workspaceFilter = '';
+      summaryState.selectedDayKey = null;
+      renderSummaryModalContent();
+      return;
+    }
+
     const dayCell = e.target.closest?.('[data-hs-day-key]');
     if (!dayCell) return;
     const dayKey = dayCell.getAttribute('data-hs-day-key');

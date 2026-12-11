@@ -65,7 +65,7 @@ function buildCascadeDataSignature(steps = [], gmList = []) {
     if (!s) continue;
     const m = s.metadata;
     const mu = m?.modelUsage;
-    tailStepPart += `|${i}:${s.status || ''}:${m?.completedAt || m?.finishedGeneratingAt || ''}:${mu?.outputTokens || ''}:${s.checkpoint?.sessionSummary?.length || 0}`;
+    tailStepPart += `|${i}:${s.status || ''}:${m?.completedAt || m?.finishedGeneratingAt || ''}:${mu?.inputTokens || ''}:${mu?.cacheReadTokens || ''}:${mu?.outputTokens || ''}:${s.checkpoint?.sessionSummary?.length || 0}`;
   }
   let tailGmPart = '';
   const gStart = Math.max(0, gLen - 3);
@@ -74,7 +74,8 @@ function buildCascadeDataSignature(steps = [], gmList = []) {
     if (!cm) continue;
     const u = cm.usage || {};
     const ctx = cm.chatStartMetadata?.contextWindowMetadata;
-    tailGmPart += `|${i}:${u.inputTokens || 0}:${u.cacheReadTokens || 0}:${u.outputTokens || u.responseOutputTokens || 0}:${cm.timeToFirstToken || ''}:${cm.streamingDuration || ''}:${ctx?.estimatedTokensUsed || 0}`;
+    const bdLen = Array.isArray(ctx?.tokenBreakdown?.children) ? ctx.tokenBreakdown.children.length : 0;
+    tailGmPart += `|${i}:${u.inputTokens || 0}:${u.cacheReadTokens || 0}:${u.cacheCreationInputTokens || 0}:${u.outputTokens || u.responseOutputTokens || 0}:${u.thinkingOutputTokens || 0}:${cm.timeToFirstToken || ''}:${cm.streamingDuration || ''}:${ctx?.estimatedTokensUsed || 0}:${ctx?.maxContextTokens || 0}:${bdLen}`;
   }
   return `${sLen}#${gLen}${tailStepPart}${tailGmPart}`;
 }
@@ -217,19 +218,24 @@ async function syncCascadeData(cascadeId, forceFull = false) {
       cache.generatorMetadata.length > prevGmCount || (cache.computed?.totalTokens || 0) > prevTotalTokens;
     const shouldRecordDelta = hasGrowth && (prevHydrated || isBrandNewFirstCall);
 
-    if (shouldRecordDelta && typeof runtimeHooks.onLiveAccountTokenDelta === 'function') {
+    if (cache.computed && typeof runtimeHooks.onLiveAccountTokenDelta === 'function') {
       const nextThink =
-        cache.computed?.totalThinkingTokens ??
-        (cache.computed?.modelBreakdown || []).reduce((s, m) => s + (m.thinkingTokens || 0), 0);
-      const tokenDelta = {
-        calls: Math.max(0, (cache.computed?.requestSteps?.length || 0) - prevStatsSnap.calls),
-        uncachedInputTokens: Math.max(0, (cache.computed?.uncachedInputTokens || 0) - prevStatsSnap.uncachedInputTokens),
-        cacheReadTokens: Math.max(0, (cache.computed?.cacheReadTokens || 0) - prevStatsSnap.cacheReadTokens),
-        cacheCreationTokens: Math.max(0, (cache.computed?.cacheCreationTokens || 0) - prevStatsSnap.cacheCreationTokens),
-        outputTokens: Math.max(0, (cache.computed?.outputTokens || 0) - prevStatsSnap.outputTokens),
-        thinkingTokens: Math.max(0, nextThink - prevStatsSnap.thinkingTokens)
+        cache.computed.totalThinkingTokens ??
+        (cache.computed.modelBreakdown || []).reduce((s, m) => s + (m.thinkingTokens || 0), 0);
+      const snapshotPayload = {
+        isSnapshot: true,
+        baselineOnly: !shouldRecordDelta,
+        prevBaseline: prevHydrated ? prevStatsSnap : null,
+        calls: cache.computed.validCallCount ?? cache.computed.requestSteps?.length ?? 0,
+        uncachedInputTokens: cache.computed.uncachedInputTokens || 0,
+        cacheReadTokens: cache.computed.cacheReadTokens || 0,
+        cacheCreationTokens: cache.computed.cacheCreationTokens || 0,
+        outputTokens: cache.computed.outputTokens || 0,
+        thinkingTokens: nextThink
       };
-      runtimeHooks.onLiveAccountTokenDelta(cascadeId, tokenDelta);
+      if (shouldRecordDelta || snapshotPayload.calls > 0 || (cache.computed.totalTokens || 0) > 0) {
+        runtimeHooks.onLiveAccountTokenDelta(cascadeId, snapshotPayload);
+      }
     }
     if (shouldRecordDelta && typeof runtimeHooks.onQuotaStale === 'function') {
       runtimeHooks.onQuotaStale();

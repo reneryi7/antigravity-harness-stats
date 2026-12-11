@@ -128,9 +128,12 @@ test('双分屏场景：左右两栏均独立挂载底栏（方案 A 四联）�
   const bars = document.querySelectorAll('.agy-hs-bottom-bar');
   assert.equal(bars.length, 2, '两个分屏均应挂载底部胶囊栏');
 
-  // 验证左栏与右栏底栏各自显示独立数据且绑定对应 cascadeId
-  assert.ok(domA.input.textContent.includes('861K tok'));
-  assert.ok(domB.input.textContent.includes('120K tok'));
+  // 验证左栏与右栏底栏各自显示独立数据（强制保留一位小数）且绑定对应 cascadeId
+  assert.ok(domA.input.textContent.includes('5h 91.0% · 周 96.0%'));
+  assert.ok(domA.input.textContent.includes('135.0 tok/s'));
+  assert.ok(domA.input.textContent.includes('861.0K tok'));
+  assert.ok(domA.input.textContent.includes('33.0%'));
+  assert.ok(domB.input.textContent.includes('120.0K tok'));
   assert.equal(bars[0].dataset.hsCascadeId, UUID_A);
   assert.equal(bars[1].dataset.hsCascadeId, UUID_B);
 
@@ -138,11 +141,11 @@ test('双分屏场景：左右两栏均独立挂载底栏（方案 A 四联）�
   assert.equal(bars[0].children[0].style.display, 'inline-flex');
   assert.equal(bars[1].children[0].style.display, 'inline-flex');
 
-  // 验证每轮徽标各自显示自己的 861K vs 120K，彻底不再串台
+  // 验证每轮徽标各自显示自己的 861.0K vs 120.0K，彻底不再串台
   const badgeA = domA.turn.querySelector('.agy-hs-turn-pill');
   const badgeB = domB.turn.querySelector('.agy-hs-turn-pill');
-  assert.ok(badgeA && badgeA.innerHTML.includes('861K tok'));
-  assert.ok(badgeB && badgeB.innerHTML.includes('120K tok'));
+  assert.ok(badgeA && badgeA.innerHTML.includes('861.0K tok'));
+  assert.ok(badgeB && badgeB.innerHTML.includes('120.0K tok'));
   assert.equal(badgeA._hsCascadeId, UUID_A);
   assert.equal(badgeB._hsCascadeId, UUID_B);
 
@@ -177,6 +180,30 @@ test('双分屏场景：左右两栏均独立挂载底栏（方案 A 四联）�
   assert.equal(barsAfter[0].children[2].style.display, 'none', '新建页隐藏 Token 胶囊');
   assert.equal(barsAfter[0].children[3].style.display, 'none', '新建页隐藏上下文胶囊');
   assert.equal(document.querySelectorAll('.agy-hs-turn-group').length, 0, '旧徽标应完全清除');
+
+  // 验证关闭 showQuotaOnNewChat 后，空白新建页连同额度胶囊一起完全隐藏
+  const { updateSettings, resetSettings } = require('../src/frontend/core/settings-store');
+  updateSettings({ showQuotaOnNewChat: false }, { persist: false });
+  mountOrUpdateBottomBars([
+    {
+      paneKey: 'pane-1',
+      rootEl: domA.root,
+      inputBoxEl: domA.input,
+      turnEls: [],
+      standaloneToolbars: [],
+      cascadeId: null,
+      paneKind: 'new-chat',
+      isSubagent: false
+    }
+  ]);
+  const hostHidden = domA.input.querySelector('.agy-hs-bottom-bar-host');
+  assert.equal(hostHidden.style.display, 'none', '关闭 showQuotaOnNewChat 后新建页应彻底隐藏底栏');
+
+  // 验证 showContextTokensInPill 开启后在上下文胶囊追加简写用量
+  updateSettings({ showQuotaOnNewChat: true, showContextTokensInPill: true }, { persist: false });
+  mountOrUpdateBottomBars([panes[0]]);
+  assert.ok(domA.input.querySelector('.agy-hs-bottom-bar').children[3].textContent.includes('33.0% · 84.5K'));
+  resetSettings();
 
   removeAllBottomBars();
   removeAllTurnBadges();
@@ -232,7 +259,7 @@ test('子代理执行界面（带禁用输入框）：直接挂载于输入框�
   assert.equal(subBar.children[1].style.display, 'inline-flex', '显示子代理会话统计胶囊');
   assert.equal(subBar.children[2].style.display, 'inline-flex', '显示子代理 Token 胶囊');
   assert.equal(subBar.children[3].style.display, 'inline-flex', '显示子代理上下文胶囊');
-  assert.ok(subBar.children[2].innerHTML.includes('45K tok'));
+  assert.ok(subBar.children[2].innerHTML.includes('45.0K tok'));
 
   // 单独全屏查看子代理时（无其他常规分屏），保留账号额度胶囊方便查看
   mountOrUpdateBottomBars([

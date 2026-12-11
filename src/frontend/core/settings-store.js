@@ -24,9 +24,11 @@ function sanitizeSettings(raw) {
     quotaWarnThreshold,
     showTopSummaryBtn: boolOrDefault('showTopSummaryBtn'),
     showQuotaPill: boolOrDefault('showQuotaPill'),
+    showQuotaOnNewChat: boolOrDefault('showQuotaOnNewChat'),
     showSessionPill: boolOrDefault('showSessionPill'),
     showTokenPill: boolOrDefault('showTokenPill'),
     showContextPill: boolOrDefault('showContextPill'),
+    showContextTokensInPill: boolOrDefault('showContextTokensInPill'),
     showTurnBadges: boolOrDefault('showTurnBadges'),
     maskAccountIdentity: boolOrDefault('maskAccountIdentity')
   };

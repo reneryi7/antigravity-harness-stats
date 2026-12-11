@@ -35,12 +35,15 @@ const appState = {
   advancedExpanded: {
     quota: false,
     session: false,
-    token: false
+    sessionTab: 'steps', // 'steps' | 'tools'
+    token: false,
+    context: false
   },
+  modelContextLimits: new Map(), // normalizedModelId -> maxContextTokens
   activeAccountId: '',
   activeAccountInfo: null, // { id, email, name, displayName, planName }
   isUpdatingDom: false,
-  globalIndexCache: null, // { v: 2, convs: { [id]: { m, s, c, t, w, sub, syncedAt, b: [...] } } }
+  globalIndexCache: null, // { v: 3, convs: { [id]: { m, s, c, t, w, sub, acct, syncedAt, b: [...] } } }
   dbStatCache: null,      // { [id]: { m: modTimeMs, s: sizeBytes } } 避免重复 StatUri
   globalQuotaCache: {
     data: null,           // { groups: [], description: '', fetchedAt: 0 }
@@ -62,6 +65,9 @@ const appState = {
     customStartMs: summaryInitNow - 7 * 86400000,
     customEndMs: summaryInitNow,
     selectedDayKey: null,
+    trendMetric: 'tokens', // 'tokens' | 'calls' | 'cache'
+    accountFilterId: '',
+    workspaceFilter: '',
     syncing: false,
     syncProgress: null,
     syncError: '',

@@ -1,7 +1,10 @@
 'use strict';
 
 const {
+  formatCompactTokens,
   formatExactNumber,
+  formatPercent1,
+  formatTps1,
   formatStepSecCompact,
   escapeHtmlAttr
 } = require('../../core/formatters');
@@ -9,9 +12,24 @@ const {
 const STEP_ROW_PITCH = 28; // 24px height + 4px margin-bottom
 const VIRTUAL_STEP_THRESHOLD = 36;
 
-/** 渲染单条模型请求步骤行 HTML */
+/** 渲染单条模型请求步骤行 HTML（悬停 tooltip 附带缓存率、TPS、思考 Token 与当步上下文） */
 function renderSingleStepRowHtml(item) {
-  const titleStr = `${item.modelName} · 第 ${item.turnNumber} 轮 (${item.stepRangeLabel}) · 输出 ${formatExactNumber(item.outputTokens)} tok`;
+  const parts = [
+    item.modelName,
+    `第 ${item.turnNumber} 轮 (${item.stepRangeLabel})`,
+    `输出 ${formatExactNumber(item.outputTokens)} tok`
+  ];
+  if (item.thinkingTokens > 0) {
+    parts.push(`含思考 ${formatExactNumber(item.thinkingTokens)} tok`);
+  }
+  if (item.contextTokens > 0) {
+    parts.push(`上下文 ${formatCompactTokens(item.contextTokens, 1)}`);
+    parts.push(`缓存 ${formatPercent1(item.cacheHitRate)}`);
+  }
+  if (item.tps > 0) {
+    parts.push(`速度 ${formatTps1(item.tps)}`);
+  }
+  const titleStr = parts.join(' · ');
   return `<div class="agy-hs-step-item" title="${escapeHtmlAttr(titleStr)}"><span class="agy-hs-step-idx"><strong>#${item.reqIndex}</strong><span class="agy-hs-step-badge">R${item.turnNumber}·${item.stepRangeLabel}</span></span><span class="agy-hs-step-ttft">${item.ttftSec > 0 ? formatStepSecCompact(item.ttftSec) : '-'}</span><span class="agy-hs-step-dur">${formatStepSecCompact(item.totalDurSec)}</span></div>`;
 }
 
@@ -70,26 +88,18 @@ function mountOrUpdateSessionStepList(listEl, reqSteps = [], scrollToBottom = fa
 
   if (reqSteps.length <= VIRTUAL_STEP_THRESHOLD) {
     listEl._vSteps = null;
-    const existingTrack = listEl.querySelector('.agy-hs-vscroll-track');
-    if (existingTrack) {
+    const last = reqSteps[reqSteps.length - 1];
+    const plainSig = `${reqSteps.length}:${last?.reqIndex || 0}:${last?.ttftSec || 0}:${last?.totalDurSec || 0}:${last?.outputTokens || 0}:${last?.totalTokens || 0}`;
+    if (listEl._lastPlainSig !== plainSig || listEl.querySelector('.agy-hs-vscroll-track')) {
       listEl.innerHTML = reqSteps.map(renderSingleStepRowHtml).join('');
-    } else {
-      const currentCount = listEl.querySelectorAll('.agy-hs-step-item').length;
-      if (currentCount === 0) {
-        listEl.innerHTML = reqSteps.map(renderSingleStepRowHtml).join('');
-      } else if (reqSteps.length > currentCount) {
-        let appendHtml = '';
-        for (let i = currentCount; i < reqSteps.length; i++) {
-          appendHtml += renderSingleStepRowHtml(reqSteps[i]);
-        }
-        listEl.insertAdjacentHTML('beforeend', appendHtml);
-      }
+      listEl._lastPlainSig = plainSig;
     }
     if (scrollToBottom && !listEl._userScrolled) {
       listEl.scrollTop = listEl.scrollHeight;
     }
     return;
   }
+  listEl._lastPlainSig = '';
 
   // 超过阈值时启用 O(1) 原位虚拟滚动
   listEl._vSteps = reqSteps;

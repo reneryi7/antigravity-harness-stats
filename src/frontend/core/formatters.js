@@ -1,15 +1,72 @@
 'use strict';
 
-/** 紧凑格式化 Token 数量（例如 12.4M, 214K, 950） */
-function formatCompactTokens(num, decimals = 1) {
-  const n = Number(num) || 0;
-  if (n < 1000) return String(Math.round(n));
-  if (n < 1_000_000) {
-    const v = (n / 1000).toFixed(decimals);
-    return (decimals > 0 && v.endsWith('.0') ? v.slice(0, -2) : v) + 'K';
+/** 按指定小数位做安全四舍五入（消除 -0 与浮点微误差） */
+function roundToDecimals(num, decimals = 1) {
+  const n = Number(num);
+  if (!Number.isFinite(n)) return 0;
+  const factor = Math.pow(10, Math.max(0, decimals));
+  const scaled = n * factor;
+  const rounded = Math.round(scaled + (scaled >= 0 ? Number.EPSILON : -Number.EPSILON)) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+/** 精确四舍五入到一位小数 */
+function roundTo1(num) {
+  return roundToDecimals(num, 1);
+}
+
+/** 格式化数值并强制保留一位小数（例如 81 -> "81.0"） */
+function formatFixed1(num, signed = false) {
+  const r = roundTo1(num);
+  const prefix = signed && r > 0 ? '+' : '';
+  return `${prefix}${r.toFixed(1)}`;
+}
+
+/** 统一百分比格式化：精确到一位小数并强制保留尾随 .0（例如 "100.0%", "81.0%", "0.0%"） */
+function formatPercent1(num, options = {}) {
+  const { clamp = true, emptyText = null, signed = false } = options;
+  if (num === null || num === undefined || num === '' || !Number.isFinite(Number(num))) {
+    return emptyText !== null ? emptyText : '0.0%';
   }
-  const v = (n / 1_000_000).toFixed(decimals);
-  return v + 'M';
+  let v = Number(num);
+  if (clamp) {
+    v = Math.max(0, Math.min(100, v));
+  }
+  return `${formatFixed1(v, signed)}%`;
+}
+
+/** 统一输出速率格式化：精确并强制保留一位小数（例如 "213.0 tok/s"） */
+function formatTps1(num, options = {}) {
+  const { emptyText = '0.0 tok/s' } = options;
+  const n = Number(num);
+  if (!Number.isFinite(n) || n <= 0) return emptyText;
+  return `${formatFixed1(n)} tok/s`;
+}
+
+/** 紧凑格式化 Token 数量（K/M/B 统一强制保留一位小数含 .0，自动处理 999.95 进位，< 1000 保留精确整数） */
+function formatCompactTokens(num, decimals = 1, options = {}) {
+  const n = Number(num);
+  if (!Number.isFinite(n) || n === 0) return '0';
+  const d = Number.isInteger(decimals) && decimals >= 0 ? decimals : 1;
+  const sign = n < 0 ? '-' : options.signed && n > 0 ? '+' : '';
+  const abs = Math.abs(n);
+  if (abs < 1000) return `${sign}${Math.round(abs)}`;
+  if (abs < 1_000_000) {
+    const kv = roundToDecimals(abs / 1000, d);
+    if (kv >= 1000) {
+      return `${sign}${(1).toFixed(d)}M`;
+    }
+    return `${sign}${kv.toFixed(d)}K`;
+  }
+  if (abs < 1_000_000_000) {
+    const mv = roundToDecimals(abs / 1_000_000, d);
+    if (mv >= 1000) {
+      return `${sign}${(1).toFixed(d)}B`;
+    }
+    return `${sign}${mv.toFixed(d)}M`;
+  }
+  const bv = roundToDecimals(abs / 1_000_000_000, d);
+  return `${sign}${bv.toFixed(d)}B`;
 }
 
 // 全局复用的高性能格式化器与有界解析缓存（避免长会话中重复初始化 Intl 与重复 Date.parse）
@@ -50,37 +107,34 @@ function parseProtoDurationSec(durStr) {
   return 0;
 }
 
-/** 格式化秒数为中文易读时长（如 "4分48秒", "28.9秒", "1秒"） */
-function formatDurationZh(sec, keepDecimalUnderMinute = false) {
-  const s = Number(sec) || 0;
-  if (s <= 0) return '0秒';
-  if (s < 1) return s.toFixed(1) + '秒';
-  if (s < 60) {
-    if (keepDecimalUnderMinute) {
-      const v = s.toFixed(1);
-      return (v.endsWith('.0') ? v.slice(0, -2) : v) + '秒';
-    }
-    return Math.round(s) + '秒';
+/** 格式化秒数为中文易读时长（强制保留一位小数并消除 60.0 秒/分进位溢出） */
+function formatDurationZh(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const totalTenths = Math.round(s * 10);
+  if (totalTenths <= 0) return '0.0秒';
+  if (totalTenths < 600) {
+    return `${(totalTenths / 10).toFixed(1)}秒`;
   }
-  const mins = Math.floor(s / 60);
-  const remSec = Math.round(s % 60);
-  if (mins < 60) {
-    return remSec > 0 ? `${mins}分${remSec}秒` : `${mins}分`;
+  const totalMins = Math.floor(totalTenths / 600);
+  const remSec = (totalTenths % 600) / 10;
+  if (totalMins < 60) {
+    return `${totalMins}分${remSec.toFixed(1)}秒`;
   }
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return `${hours}小时${remMins}分`;
+  const totalDeciMins = Math.round((totalTenths / 600) * 10);
+  const hours = Math.floor(totalDeciMins / 600);
+  const remMins = (totalDeciMins % 600) / 10;
+  return `${hours}小时${remMins.toFixed(1)}分`;
 }
 
-/** 格式化紧凑秒数用于步骤列表（如 "0.8s", "15.1s", "1m12s"） */
+/** 格式化紧凑秒数用于步骤列表（统一保留一位小数，如 "0.8s", "15.1s", "1m12.0s"） */
 function formatStepSecCompact(sec) {
-  const s = Number(sec) || 0;
-  if (s <= 0) return '0.0s';
-  if (s < 10) return s.toFixed(2) + 's';
-  if (s < 60) return s.toFixed(1) + 's';
-  const mins = Math.floor(s / 60);
-  const rem = Math.round(s % 60);
-  return rem > 0 ? `${mins}m${rem}s` : `${mins}m`;
+  const s = Math.max(0, Number(sec) || 0);
+  const totalTenths = Math.round(s * 10);
+  if (totalTenths <= 0) return '0.0s';
+  if (totalTenths < 600) return `${(totalTenths / 10).toFixed(1)}s`;
+  const mins = Math.floor(totalTenths / 600);
+  const rem = (totalTenths % 600) / 10;
+  return `${mins}m${rem.toFixed(1)}s`;
 }
 
 /** 格式化 ISO 时间戳为 "M月D日 HH:mm"（带缓存） */
@@ -156,15 +210,15 @@ function formatRangeTimeCompact(tsMs) {
   return `${m}-${day} ${hh}:${mm}`;
 }
 
-/** 格式化毫秒或秒数为紧凑精确时间（如 "2.34s", "14.2s", "1m18s"） */
+/** 格式化秒数为紧凑延迟时间（统一保留一位小数，如 "2.3s", "14.2s", "1m18.0s"） */
 function formatLatencySec(sec) {
-  const s = Number(sec) || 0;
+  const s = Math.max(0, Number(sec) || 0);
   if (s <= 0) return '-';
-  if (s < 10) return s.toFixed(2) + 's';
-  if (s < 60) return s.toFixed(1) + 's';
-  const mins = Math.floor(s / 60);
-  const rem = Math.round(s % 60);
-  return rem > 0 ? `${mins}m${rem}s` : `${mins}m`;
+  const totalTenths = Math.round(s * 10);
+  if (totalTenths < 600) return `${(totalTenths / 10).toFixed(1)}s`;
+  const mins = Math.floor(totalTenths / 600);
+  const rem = (totalTenths % 600) / 10;
+  return `${mins}m${rem.toFixed(1)}s`;
 }
 
 /** 格式化配额重置倒计时 */
@@ -218,15 +272,25 @@ function formatResetFullZh(resetIso, nowMs = Date.now()) {
   return clk ? `${cd} · ${clk}` : cd;
 }
 
-/** 将分位数计算应用到已排序数值数组 (p in [0, 1]) */
+/** 将标准 R-7 线性插值分位数应用到已排序数值数组 (p in [0, 1]) */
 function calcPercentile(sortedArr, p) {
   if (!sortedArr || sortedArr.length === 0) return 0;
   if (sortedArr.length === 1) return sortedArr[0];
-  const idx = Math.min(sortedArr.length - 1, Math.max(0, Math.floor((sortedArr.length - 1) * p)));
-  return sortedArr[idx];
+  const clampedP = Math.max(0, Math.min(1, Number(p) || 0));
+  const pos = (sortedArr.length - 1) * clampedP;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sortedArr[lo];
+  const weight = pos - lo;
+  return sortedArr[lo] + (sortedArr[hi] - sortedArr[lo]) * weight;
 }
 
 module.exports = {
+  roundToDecimals,
+  roundTo1,
+  formatFixed1,
+  formatPercent1,
+  formatTps1,
   formatCompactTokens,
   fastParseIsoMs,
   formatExactNumber,

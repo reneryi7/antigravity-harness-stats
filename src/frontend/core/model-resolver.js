@@ -16,6 +16,8 @@ function formatThinkingLevel(raw) {
   if (!trimmed) return '';
   const lower = trimmed.toLowerCase();
   const knownMap = {
+    none: 'None',
+    off: 'Off',
     minimal: 'Minimal',
     low: 'Low',
     medium: 'Medium',
@@ -23,6 +25,9 @@ function formatThinkingLevel(raw) {
     high: 'High',
     max: 'Max',
     xhigh: 'XHigh',
+    extra_high: 'XHigh',
+    'extra-high': 'XHigh',
+    'extra high': 'XHigh',
     thinking: 'Thinking'
   };
   if (knownMap[lower]) return knownMap[lower];
@@ -57,7 +62,9 @@ function parseModelDisplayAndEffort(displayName, rawEnum, explicitEffort) {
 
   if (rawEnum && typeof rawEnum === 'string' && !rawEnum.startsWith('MODEL_PLACEHOLDER')) {
     const cleaned = rawEnum.replace(/^MODEL_/, '');
-    const enumEffortMatch = cleaned.match(/^(.*?)_(MINIMAL|LOW|MEDIUM|HIGH|MAX|THINKING)$/i);
+    const enumEffortMatch = cleaned.match(
+      /^(.*?)_(NONE|OFF|MINIMAL|LOW|MEDIUM|HIGH|EXTRA_HIGH|XHIGH|MAX|THINKING)$/i
+    );
     if (enumEffortMatch) {
       if (!thinkingLevel) {
         thinkingLevel = formatThinkingLevel(enumEffortMatch[2]);

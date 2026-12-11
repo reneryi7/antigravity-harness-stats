@@ -5,7 +5,7 @@ const { getSettings } = require('../../core/settings-store');
 const {
   formatCompactTokens,
   formatExactNumber,
-  formatDurationZh
+  formatPercent1
 } = require('../../core/formatters');
 const {
   getPopoverElement,
@@ -14,13 +14,18 @@ const {
 } = require('./controller');
 const { mountOrUpdateSessionStepList } = require('./virtual-steps');
 const {
+  computeContextBarWidths,
   renderModelBreakdownItemsHtml,
+  renderToolBreakdownItemsHtml,
+  renderSessionStatsRowsHtml,
   renderGlobalTokenRowsHtml,
+  renderContextRowsHtml,
+  renderContextAdvancedBodyHtml,
   renderAccountQuotaPopover
 } = require('./cards');
 
 /**
- * 在不销毁已展开抽屉与滚动状态的前提下，原位静默更新已打开浮层的内容（支持分屏 cascadeId 隔离与上下文进度条/压缩标签同步）
+ * 在不销毁已展开抽屉与滚动状态的前提下，原位静默更新已打开浮层的内容（含分屏 cascadeId 隔离）
  */
 function updateOpenPopoverInPlace(panelKey, payload, anchorEl = null, cascadeId = '') {
   const popoverEl = getPopoverElement();
@@ -31,7 +36,7 @@ function updateOpenPopoverInPlace(panelKey, payload, anchorEl = null, cascadeId 
     const quotaVm = payload;
     const isRefreshing = !!appState.globalQuotaCache.fetchingPromise;
     const maskFlag = getSettings().maskAccountIdentity ? 1 : 0;
-    const sig = `quota:${quotaVm?.fetchedAt || 0}:${quotaVm?.pillText || ''}:${isRefreshing ? 1 : 0}:${appState.advancedExpanded.quota ? 1 : 0}:${appState.activeAccountId || ''}:${maskFlag}`;
+    const sig = `quota:${quotaVm?.fetchedAt || 0}:${quotaVm?.pillText || ''}:${quotaVm?.groups?.length || 0}:${isRefreshing ? 1 : 0}:${appState.advancedExpanded.quota ? 1 : 0}:${appState.activeAccountId || ''}:${maskFlag}`;
     if (popoverEl._lastStatsSig === sig) return;
     popoverEl._lastStatsSig = sig;
 
@@ -52,28 +57,57 @@ function updateOpenPopoverInPlace(panelKey, payload, anchorEl = null, cascadeId 
   const stats = payload;
   if (!stats) return;
   const modelsCount = stats.modelBreakdown ? stats.modelBreakdown.length : 0;
+  const toolsCount = stats.toolBreakdown ? stats.toolBreakdown.length : 0;
   const resolvedCid = cascadeId || anchorEl?._hsCascadeId || '';
-  const sig = `${resolvedCid}:${stats.turnsCount}:${stats.stepsCount}:${stats.totalTokens}:${stats.cacheCreationTokens || 0}:${stats.totalThinkingTokens || 0}:${stats.usedContextTokens}:${stats.compactionCount}:${modelsCount}`;
+  const sig = [
+    resolvedCid,
+    stats.turnsCount,
+    stats.stepsCount,
+    stats.totalTokens,
+    stats.cacheCreationTokens || 0,
+    stats.totalThinkingTokens || 0,
+    Math.round((stats.cacheHitRate || 0) * 10),
+    Math.round((stats.modelDurationSec || 0) * 10),
+    Math.round((stats.toolDurationSec || 0) * 10),
+    Math.round((stats.avgTtftSec || 0) * 10),
+    Math.round((stats.avgTps || 0) * 10),
+    stats.failedCalls || 0,
+    stats.usedContextTokens || 0,
+    stats.maxContextTokens || 0,
+    stats.estimatedContextTokens || 0,
+    stats.contextSource || '',
+    stats.compactionCount || 0,
+    modelsCount,
+    toolsCount,
+    appState.advancedExpanded.sessionTab || 'steps',
+    appState.advancedExpanded.context ? 1 : 0
+  ].join(':');
   if (popoverEl._lastStatsSig === sig) return;
   popoverEl._lastStatsSig = sig;
 
   if (panelKey === 'session') {
     const headerVal = popoverEl.querySelector('.agy-hs-pop-value');
     if (headerVal) headerVal.textContent = `${stats.turnsCount} 轮 ${stats.stepsCount} 步`;
-    const vals = popoverEl.querySelectorAll('.agy-hs-pop-rows .agy-hs-pop-val');
-    if (vals.length >= 4) {
-      vals[0].textContent = formatDurationZh(stats.modelDurationSec, false);
-      vals[1].textContent = formatDurationZh(stats.toolDurationSec, true);
-      vals[2].textContent = formatDurationZh(stats.avgTtftSec, false);
-      vals[3].textContent = `${stats.avgTps} tok/s`;
+    const rowsWrap = popoverEl.querySelector('.agy-hs-pop-rows');
+    if (rowsWrap) {
+      rowsWrap.innerHTML = renderSessionStatsRowsHtml(stats);
     }
-    const headCountSpan = popoverEl.querySelector('.agy-hs-adv-head span:first-child');
     const reqSteps = stats.requestSteps || [];
-    if (headCountSpan) headCountSpan.textContent = `请求步骤 (${reqSteps.length} 次调用)`;
+    const tools = stats.toolBreakdown || [];
+    const stepTab = popoverEl.querySelector('[data-hs-session-tab="steps"]');
+    const toolTab = popoverEl.querySelector('[data-hs-session-tab="tools"]');
+    if (stepTab) stepTab.textContent = `请求 (${reqSteps.length})`;
+    if (toolTab) toolTab.textContent = `工具 (${tools.length})`;
     if (appState.advancedExpanded.session) {
       const listEl = popoverEl.querySelector('.agy-hs-scroll-list');
       if (listEl) {
-        mountOrUpdateSessionStepList(listEl, reqSteps, !listEl._userScrolled);
+        if (appState.advancedExpanded.sessionTab === 'tools') {
+          const prevTop = listEl.scrollTop;
+          listEl.innerHTML = renderToolBreakdownItemsHtml(tools);
+          listEl.scrollTop = prevTop;
+        } else {
+          mountOrUpdateSessionStepList(listEl, reqSteps, !listEl._userScrolled);
+        }
       }
     }
   } else if (panelKey === 'token') {
@@ -98,9 +132,10 @@ function updateOpenPopoverInPlace(panelKey, payload, anchorEl = null, cascadeId 
     }
   } else if (panelKey === 'context') {
     const strongTitle = popoverEl.querySelector('.agy-hs-pop-title-strong');
-    if (strongTitle) strongTitle.textContent = `${stats.contextUsedPercent}%`;
+    if (strongTitle) strongTitle.textContent = formatPercent1(stats.contextUsedPercent);
 
-    // 同步刷新绿色「已压缩」标签（处理悬停期间刚完成 /compact 的场景）
+    const isEst =
+      stats.contextSource === 'estimated' || stats.contextSource === 'post-compact-estimated';
     const titleWrap = popoverEl.querySelector('.agy-hs-pop-title');
     if (titleWrap) {
       let compactTag = titleWrap.querySelector('.agy-hs-compact-tag');
@@ -115,33 +150,46 @@ function updateOpenPopoverInPlace(panelKey, payload, anchorEl = null, cascadeId 
       } else if (compactTag) {
         compactTag.remove();
       }
+
+      let estTag = titleWrap.querySelector('.agy-hs-est-tag');
+      if (isEst) {
+        if (!estTag) {
+          estTag = document.createElement('span');
+          estTag.className = 'agy-hs-est-tag';
+          estTag.textContent = '预估';
+          titleWrap.appendChild(estTag);
+        }
+      } else if (estTag) {
+        estTag.remove();
+      }
     }
 
     const headerVal = popoverEl.querySelector('.agy-hs-pop-value');
     if (headerVal) {
-      headerVal.textContent = `~${formatCompactTokens(stats.usedContextTokens, 0)} / ${formatCompactTokens(stats.maxContextTokens, 0)}`;
+      headerVal.textContent = `${isEst ? '~' : ''}${formatCompactTokens(stats.usedContextTokens, 1)} / ${formatCompactTokens(stats.maxContextTokens, 1)}`;
     }
 
-    // 原地同步三色上下文分段条宽度
-    const barDenom = Math.max(1, stats.maxContextTokens, stats.usedContextTokens);
-    const sysSeg = popoverEl.querySelector('.agy-hs-ctx-bar .agy-hs-color-sys');
-    const toolSeg = popoverEl.querySelector('.agy-hs-ctx-bar .agy-hs-color-tool');
-    const msgSeg = popoverEl.querySelector('.agy-hs-ctx-bar .agy-hs-color-msg');
-    if (sysSeg) {
-      sysSeg.style.width = `${Math.max(0.5, Math.min(100, (stats.systemPromptTokens / barDenom) * 100)).toFixed(2)}%`;
-    }
-    if (toolSeg) {
-      toolSeg.style.width = `${Math.max(0.8, Math.min(100, (stats.toolDefTokens / barDenom) * 100)).toFixed(2)}%`;
-    }
-    if (msgSeg) {
-      msgSeg.style.width = `${Math.max(0.8, Math.min(100, (stats.conversationTokens / barDenom) * 100)).toFixed(2)}%`;
-    }
+    const w = computeContextBarWidths(stats);
+    const applySeg = (cls, val) => {
+      const seg = popoverEl.querySelector(`.agy-hs-ctx-bar .${cls}`);
+      if (!seg) return;
+      seg.style.width = `${val.toFixed(1)}%`;
+      seg.style.display = val > 0 ? 'block' : 'none';
+    };
+    applySeg('agy-hs-color-sys', w.sys);
+    applySeg('agy-hs-color-tool', w.tool);
+    applySeg('agy-hs-color-msg', w.msg);
+    applySeg('agy-hs-color-other', w.other);
 
-    const vals = popoverEl.querySelectorAll('.agy-hs-pop-rows .agy-hs-pop-val');
-    if (vals.length >= 3) {
-      vals[0].textContent = `~${formatCompactTokens(stats.systemPromptTokens, 1)}`;
-      vals[1].textContent = `~${formatCompactTokens(stats.toolDefTokens, 1)}`;
-      vals[2].textContent = `~${formatCompactTokens(stats.conversationTokens, 0)}`;
+    const rowsWrap = popoverEl.querySelector('[data-hs-ctx-rows]');
+    if (rowsWrap) {
+      rowsWrap.innerHTML = renderContextRowsHtml(stats);
+    }
+    if (appState.advancedExpanded.context) {
+      const advBody = popoverEl.querySelector('[data-hs-ctx-adv-body]');
+      if (advBody) {
+        advBody.innerHTML = renderContextAdvancedBodyHtml(stats);
+      }
     }
   }
 }

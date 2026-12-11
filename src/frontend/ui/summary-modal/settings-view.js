@@ -33,9 +33,9 @@ function renderSettingsViewHtml() {
   ];
 
   const warnOptions = [
-    { val: 15, label: '15%' },
-    { val: 20, label: '20%' },
-    { val: 30, label: '30%' }
+    { val: 15, label: '15.0%' },
+    { val: 20, label: '20.0%' },
+    { val: 30, label: '30.0%' }
   ];
 
   return `
@@ -65,7 +65,7 @@ function renderSettingsViewHtml() {
             <div class="agy-hs-set-row">
               <div class="agy-hs-set-info">
                 <span class="agy-hs-set-name">实时额度低余量预警阈值</span>
-                <span class="agy-hs-set-desc">5h 或周额度低于该比例变为琥珀色提醒，低于 10% 自动升级为红色预警</span>
+                <span class="agy-hs-set-desc">5h 或周额度低于该比例变为琥珀色提醒，低于 10.0% 自动升级为红色预警</span>
               </div>
               <div class="agy-hs-seg-group">
                 ${warnOptions
@@ -95,26 +95,38 @@ function renderSettingsViewHtml() {
             ${renderSwitchItemHtml(
               'showQuotaPill',
               '底部第 1 胶囊：账号额度 (5h / 周)',
-              '在会话统计左侧简洁展示 5h 与周剩余额度，悬停浮窗支持高级显示查看当前账号 5h 与本周 Token 消耗及缓存率',
+              '在会话统计左侧简洁展示 5h 与周剩余额度，悬停浮窗支持高级显示查看 5h/本周 Token 消耗与各配额桶明细',
               s.showQuotaPill
+            )}
+            ${renderSwitchItemHtml(
+              'showQuotaOnNewChat',
+              '新建对话页保留账号额度胶囊',
+              '关闭后空白新建对话界面将完全隐藏底栏；会话统计、Token 与上下文胶囊在新建页始终隐藏',
+              s.showQuotaOnNewChat
             )}
             ${renderSwitchItemHtml(
               'showSessionPill',
               '底部第 2 胶囊：会话统计',
-              '显示当前对话轮数、推理步数、流式 TPS 及每步请求耗时明细',
+              '显示当前对话轮数、推理步数、流式 TPS、每步请求耗时与工具耗时 Top',
               s.showSessionPill
             )}
             ${renderSwitchItemHtml(
               'showTokenPill',
               '底部第 3 胶囊：Token 用量',
-              '显示当前会话累计 Token、缓存命中率及各具体模型规格拆分',
+              '显示当前会话累计 Token、缓存命中率及各具体模型规格与性能拆分',
               s.showTokenPill
             )}
             ${renderSwitchItemHtml(
               'showContextPill',
               '底部第 4 胶囊：上下文已用',
-              '显示上下文窗口占用百分比与 /compact 压缩后容量实时感知',
+              '优先基于服务端真实计数 (输入 + 输出) 展示上下文占用、剩余空间与 /compact 压缩感知',
               s.showContextPill
+            )}
+            ${renderSwitchItemHtml(
+              'showContextTokensInPill',
+              '上下文胶囊附带简写用量',
+              '在底栏百分比右侧同时显示当前上下文 Token 简写（如 24.5% · 125.4K）',
+              s.showContextTokensInPill
             )}
             ${renderSwitchItemHtml(
               'showTurnBadges',

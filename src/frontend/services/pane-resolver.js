@@ -71,6 +71,18 @@ const IGNORED_ID_KEYS = new Set([
 
 const OVERLAY_IGNORE_SELECTOR =
   '[role="dialog"], [role="alertdialog"], #agy-hs-summary-backdrop, #agy-harness-popover, [data-testid="settings-sidebar"]';
+const SIDEBAR_IGNORE_SELECTOR =
+  'aside, nav, [role="navigation"], [role="complementary"], [data-testid*="sidebar"]';
+const NEW_CHAT_TITLES = new Set([
+  '新建对话',
+  '新对话',
+  'new conversation',
+  'new chat',
+  'home',
+  'welcome'
+]);
+const NON_CURRENT_ID_PREFIX_RE =
+  /^(?:parent|root|source|origin|last|prev|previous|hovered|focused|pinned|selected|draft|default|fallback|initial|recent|archived|deleted|target|next)/i;
 
 let cachedFiberKeyName = null;
 let cachedPropsKeyName = null;
@@ -89,6 +101,7 @@ function normalizeUuid(val) {
 function isElementVisible(el) {
   if (!el || !el.isConnected) return false;
   if (el.closest?.(OVERLAY_IGNORE_SELECTOR)) return false;
+  if (el.closest?.('[aria-hidden="true"], [inert]')) return false;
   if (el._hsMockHidden) return false;
   if (typeof el.getBoundingClientRect === 'function') {
     try {
@@ -101,7 +114,7 @@ function isElementVisible(el) {
   if (typeof getComputedStyle === 'function') {
     try {
       const cs = getComputedStyle(el);
-      if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) {
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.contentVisibility === 'hidden')) {
         return false;
       }
     } catch {}
@@ -188,7 +201,7 @@ function inspectObjectForCascadeInfo(obj, depth = 0, seen = null) {
       if (IGNORED_ID_KEYS.has(k)) continue;
       const val = obj[k];
       if (typeof val === 'string') {
-        if (/^(?:parent|root|source|origin)/i.test(k)) continue;
+        if (NON_CURRENT_ID_PREFIX_RE.test(k)) continue;
         if (/(?:cascade|conversation|trajectory).*id$/i.test(k)) {
           const uid = normalizeUuid(val);
           if (uid) {
@@ -249,8 +262,9 @@ function inspectObjectForCascadeInfo(obj, depth = 0, seen = null) {
  * 在严格限定于 boundaryRootEl 边界内的 React Fiber 树中向上溯源当前面板绑定的 cascadeId
  * 绝不跨出分屏边界读取外层容器或其他分屏的会话 ID！
  */
-function extractCascadeInfoFromFiber(startEl, boundaryRootEl) {
+function extractCascadeInfoFromFiber(startEl, boundaryRootEl, options = {}) {
   if (!startEl) return null;
+  const allowLooseHookUuid = options.allowLooseHookUuid !== false;
   const { fiber: initialFiber, props: hostProps } = getReactFiberAndProps(startEl);
 
   let detectedSubagent = false;
@@ -306,7 +320,13 @@ function extractCascadeInfoFromFiber(startEl, boundaryRootEl) {
       while (hook && hookSteps < 10) {
         hookSteps++;
         const hv = hook.memoizedState;
-        if (typeof hv === 'string' && isValidUuid(hv) && appState.knownConversationIds.has(hv.trim())) {
+        if (
+          allowLooseHookUuid &&
+          steps <= 24 &&
+          typeof hv === 'string' &&
+          isValidUuid(hv) &&
+          appState.knownConversationIds.has(hv.trim())
+        ) {
           return {
             cascadeId: hv.trim(),
             isSubagent: detectedSubagent,
@@ -369,8 +389,19 @@ function extractTurnMatchHintFromFiber(turnEl) {
   return null;
 }
 
-/** 在指定面板 DOM 范围内扫描显式 data-* 属性或 /c/<uuid> 链接 */
+/** 判断节点是否位于当前面板之外的侧边栏或浮层中 */
+function isForeignSidebarOrOverlay(node, anchorSidebarEl) {
+  if (!node || node.nodeType !== 1) return true;
+  if (node.closest?.(OVERLAY_IGNORE_SELECTOR)) return true;
+  const sidebarEl = node.closest?.(SIDEBAR_IGNORE_SELECTOR) || null;
+  if (sidebarEl && sidebarEl !== anchorSidebarEl) return true;
+  return false;
+}
+
+/** 在指定面板 DOM 范围内扫描显式 data-* 属性或 /c/<uuid> 链接（严格跳过侧边栏与不可见保活节点） */
 function extractCascadeIdFromPaneDom(pane) {
+  const anchorNode = pane.inputBoxEl || pane.turnEls?.[0] || pane.headerEl || null;
+  const anchorSidebarEl = anchorNode?.closest?.(SIDEBAR_IGNORE_SELECTOR) || null;
   const candidates = [pane.turnEls?.[0], pane.inputBoxEl, pane.headerEl, pane.rootEl].filter(Boolean);
   const attrNames = ['data-cascade-id', 'data-conversation-id', 'data-trajectory-id', 'data-subagent-conversation-id'];
 
@@ -378,6 +409,7 @@ function extractCascadeIdFromPaneDom(pane) {
     let cur = node;
     let depth = 0;
     while (cur && cur.nodeType === 1 && depth < 12) {
+      if (isForeignSidebarOrOverlay(cur, anchorSidebarEl)) break;
       for (let i = 0; i < attrNames.length; i++) {
         const val = cur.getAttribute?.(attrNames[i]);
         const uid = normalizeUuid(val);
@@ -394,12 +426,14 @@ function extractCascadeIdFromPaneDom(pane) {
     }
   }
 
-  // 检查面板头部或主体内是否存在显式指向会话的链接（仅限 rootEl 内部）
-  if (pane.rootEl?.querySelector) {
-    const tagged = pane.rootEl.querySelector(
+  // 检查面板头部或主体内是否存在显式指向会话的可见节点（严格排除侧边栏会话列表与隐藏节点）
+  if (pane.rootEl?.querySelectorAll) {
+    const taggedList = pane.rootEl.querySelectorAll(
       '[data-cascade-id], [data-conversation-id], [data-trajectory-id], [data-subagent-conversation-id]'
     );
-    if (tagged) {
+    for (let tIdx = 0; tIdx < taggedList.length; tIdx++) {
+      const tagged = taggedList[tIdx];
+      if (!isElementVisible(tagged) || isForeignSidebarOrOverlay(tagged, anchorSidebarEl)) continue;
       for (let i = 0; i < attrNames.length; i++) {
         const uid = normalizeUuid(tagged.getAttribute?.(attrNames[i]));
         if (uid) {
@@ -411,7 +445,7 @@ function extractCascadeIdFromPaneDom(pane) {
       }
     }
     const headerLink = pane.headerEl?.querySelector?.('a[href*="/c/"]');
-    if (headerLink) {
+    if (headerLink && isElementVisible(headerLink) && !isForeignSidebarOrOverlay(headerLink, anchorSidebarEl)) {
       const m = String(headerLink.getAttribute('href') || '').match(URL_CONV_RE);
       if (m && m[1]) return { cascadeId: m[1], isSubagent: false };
     }
@@ -489,11 +523,33 @@ function countContained(container, list) {
  * 保证每个分屏获得互不相交的独占 DOM 边界 rootEl。
  */
 function climbToExclusivePaneRoot(anchorEl, allInputBoxes, allHeaders, claimedRoots) {
+  const anchorInSidebar = Boolean(anchorEl?.closest?.(SIDEBAR_IGNORE_SELECTOR));
   let cur = anchorEl;
   while (cur && cur.parentElement) {
     const parent = cur.parentElement;
     if (parent === document.body || parent === document.documentElement) {
       break;
+    }
+    // 主内容区面板绝不越过 <main> 或吞并包含侧边栏（会话历史列表）的外层布局壳
+    if (!anchorInSidebar) {
+      if (cur.matches?.('main, [role="main"]')) {
+        break;
+      }
+      if (parent.matches?.(SIDEBAR_IGNORE_SELECTOR)) {
+        break;
+      }
+      const parentSidebars = parent.querySelectorAll?.(SIDEBAR_IGNORE_SELECTOR) || [];
+      let introducesForeignSidebar = false;
+      for (let i = 0; i < parentSidebars.length; i++) {
+        const sb = parentSidebars[i];
+        if (isElementVisible(sb) && !cur.contains(sb)) {
+          introducesForeignSidebar = true;
+          break;
+        }
+      }
+      if (introducesForeignSidebar) {
+        break;
+      }
     }
     // 若父节点已囊括其他输入框，说明 parent 是多分屏容器，停在 cur
     if (containsAnyOther(parent, allInputBoxes, anchorEl)) {
@@ -533,21 +589,49 @@ function climbToExclusivePaneRoot(anchorEl, allInputBoxes, allHeaders, claimedRo
   return cur;
 }
 
-/** 提取面板头部用于交叉匹配兜底的规范化标题文本 */
+/** 递归收集头部节点中的非按钮纯文本（兼容真实 DOM 与无 childNodes 的 MockElement） */
+function collectNonButtonText(node) {
+  if (!node) return '';
+  if (node.nodeType === 3) return String(node.nodeValue || '');
+  if (node.nodeType !== 1) return '';
+  if (
+    node.tagName === 'BUTTON' ||
+    node.tagName === 'SVG' ||
+    node.tagName === 'SCRIPT' ||
+    node.tagName === 'STYLE' ||
+    node.id === 'agy-hs-global-summary-btn' ||
+    node.getAttribute?.('role') === 'button'
+  ) {
+    return '';
+  }
+  if (node.childNodes && typeof node.childNodes.length === 'number') {
+    let acc = '';
+    for (let i = 0; i < node.childNodes.length; i++) {
+      acc += ' ' + collectNonButtonText(node.childNodes[i]);
+    }
+    return acc;
+  }
+  const own = typeof node._textContent === 'string' ? node._textContent : '';
+  const kids = Array.isArray(node.children) ? node.children : [];
+  if (kids.length === 0) {
+    return own || String(node.textContent || '');
+  }
+  return own + ' ' + kids.map(collectNonButtonText).join(' ');
+}
+
+/** 提取面板头部用于交叉匹配兜底的规范化标题文本（排除按钮文案与空白新建页占位标题） */
 function extractPaneTitleFromHeader(headerEl) {
   if (!headerEl) return '';
   const cloneTexts = [];
-  // 排除按钮内的文案（如「用量汇总」），优先取标题节点或非按钮纯文本
-  const walkerEl = headerEl;
   const headingCand =
-    walkerEl.querySelector?.('[data-testid="conversation-title"], [data-testid="pane-title"], h1, h2, .truncate') ||
+    headerEl.querySelector?.('[data-testid="conversation-title"], [data-testid="pane-title"], h1, h2, .truncate') ||
     null;
-  if (headingCand && !headingCand.closest?.('button')) {
-    const t = String(headingCand.textContent || '').trim();
+  if (headingCand && !headingCand.closest?.('button, [role="button"]')) {
+    const t = collectNonButtonText(headingCand).replace(/用量汇总/g, '').replace(/\s+/g, ' ').trim();
     if (t) cloneTexts.push(t);
   }
   if (cloneTexts.length === 0) {
-    const raw = String(walkerEl.textContent || '')
+    const raw = collectNonButtonText(headerEl)
       .replace(/用量汇总/g, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -557,7 +641,24 @@ function extractPaneTitleFromHeader(headerEl) {
       cloneTexts.push(parts.length > 1 ? parts.slice(1).join(' / ') : raw);
     }
   }
-  return (cloneTexts[0] || '').trim();
+  const finalTitle = (cloneTexts[0] || '').trim();
+  if (!finalTitle || NEW_CHAT_TITLES.has(finalTitle.toLowerCase())) {
+    return '';
+  }
+  return finalTitle;
+}
+
+/** 判断输入框是否处于禁用/只读态（子代理视图特征） */
+function isDisabledSubagentComposer(inputBoxEl) {
+  if (!inputBoxEl) return false;
+  const editable = inputBoxEl.querySelector?.('textarea, [contenteditable]');
+  return Boolean(
+    inputBoxEl.getAttribute?.('aria-disabled') === 'true' ||
+      inputBoxEl.hasAttribute?.('data-disabled') ||
+      editable?.disabled === true ||
+      editable?.getAttribute?.('contenteditable') === 'false' ||
+      editable?.getAttribute?.('aria-disabled') === 'true'
+  );
 }
 
 function getStablePaneKey(rootEl) {
@@ -863,7 +964,24 @@ function discoverActivePanes() {
       pane.rootEl?.querySelector?.('[data-testid="input-cancel-button"], [data-testid="send-button-loading"]')
     );
 
-    // Layer 1: 面板内显式 DOM 属性 / 链接
+    // 空白新建页前置门禁：既无可见消息轮次/工具栏、也无有效对话标题、非生成态且非禁用态子代理输入框时，
+    // 严格判定为 new-chat，绝不向下扫描侧边栏或向上穿越全局 React Fiber 误抓历史会话 ID
+    const isDisabledComposer = isDisabledSubagentComposer(pane.inputBoxEl);
+    pane.hasConversationAnchor =
+      pane.turnEls.length > 0 ||
+      pane.standaloneToolbars.length > 0 ||
+      pane.isGenerating ||
+      Boolean(pane.title) ||
+      isDisabledComposer;
+    if (!pane.hasConversationAnchor) {
+      pane.cascadeId = null;
+      pane.paneKind = 'new-chat';
+      pane.isSubagent = false;
+      pane.resolutionSource = 'new-chat-guard';
+      continue;
+    }
+
+    // Layer 1: 面板内显式 DOM 属性 / 链接（已排除侧边栏与不可见保活节点）
     const domRes = extractCascadeIdFromPaneDom(pane);
     if (domRes?.cascadeId) {
       pane.cascadeId = domRes.cascadeId;
@@ -877,7 +995,9 @@ function discoverActivePanes() {
     // Layer 2: 严格限定于面板边界内的 React Fiber 溯源
     const fiberAnchors = [pane.turnEls[0], pane.inputBoxEl, pane.headerEl].filter(Boolean);
     for (let a = 0; a < fiberAnchors.length; a++) {
-      const fRes = extractCascadeInfoFromFiber(fiberAnchors[a], pane.rootEl);
+      const fRes = extractCascadeInfoFromFiber(fiberAnchors[a], pane.rootEl, {
+        allowLooseHookUuid: pane.turnEls.length > 0 || pane.standaloneToolbars.length > 0
+      });
       if (fRes?.isSubagent) pane.isSubagent = true;
       if (fRes?.cascadeId) {
         pane.cascadeId = fRes.cascadeId;
@@ -917,24 +1037,14 @@ function discoverActivePanes() {
   if (urlCid && !resolvedIds.has(urlCid)) {
     if (panes.length === 1) {
       const single = panes[0];
-      const looksLikeConversation =
-        single.turnEls.length > 0 ||
-        single.standaloneToolbars.length > 0 ||
-        single.isGenerating ||
-        Boolean(single.title) ||
-        Boolean(single.headerEl);
-      if (!single.cascadeId && looksLikeConversation) {
+      if (!single.cascadeId && single.hasConversationAnchor) {
         single.cascadeId = urlCid;
         single.resolutionSource = 'url';
         resolvedIds.add(urlCid);
       }
     } else if (panes.length > 1) {
       // 多分屏下，仅当恰好存在 1 个带内容/标题但尚未匹配 ID 的主对话面板时，才允许安全归属给它
-      const unresolvedConvPanes = panes.filter(
-        (p) =>
-          !p.cascadeId &&
-          (p.turnEls.length > 0 || p.standaloneToolbars.length > 0 || p.isGenerating || Boolean(p.title))
-      );
+      const unresolvedConvPanes = panes.filter((p) => !p.cascadeId && p.hasConversationAnchor);
       if (unresolvedConvPanes.length === 1) {
         unresolvedConvPanes[0].cascadeId = urlCid;
         unresolvedConvPanes[0].resolutionSource = 'url-unique';
@@ -963,15 +1073,7 @@ function discoverActivePanes() {
 
     // 探测禁用态子代理输入框（子代理界面通常有输入框但处于只读/禁用态）
     if (!pane.isSubagent && pane.inputBoxEl) {
-      const editable = pane.inputBoxEl.querySelector?.('textarea, [contenteditable]');
-      const isDisabledComposer = Boolean(
-        pane.inputBoxEl.getAttribute?.('aria-disabled') === 'true' ||
-          pane.inputBoxEl.hasAttribute?.('data-disabled') ||
-          editable?.disabled === true ||
-          editable?.getAttribute?.('contenteditable') === 'false' ||
-          editable?.getAttribute?.('aria-disabled') === 'true'
-      );
-      if (isDisabledComposer && meta === undefined) {
+      if (isDisabledSubagentComposer(pane.inputBoxEl) && meta === undefined) {
         fetchPaneMetadataIfNeeded(pane.cascadeId);
       }
     }

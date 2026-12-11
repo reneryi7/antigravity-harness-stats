@@ -1,5 +1,6 @@
 'use strict';
 
+const { QUARTER_HOUR_MS } = require('../../core/constants');
 const { appState } = require('../../core/state');
 const {
   fastParseIsoMs,
@@ -19,6 +20,9 @@ const {
   scheduleSaveDbStatCache
 } = require('./cache-store');
 
+let activeSyncMeta = null;
+let pendingSyncRequest = null;
+
 function cleanWorkspaceDisplayName(rawName, uriFallback = '') {
   let val = rawName || '';
   if (val) {
@@ -36,11 +40,55 @@ function cleanWorkspaceDisplayName(rawName, uriFallback = '') {
   return val || '未绑定工作区';
 }
 
+/** 读取内存中某个会话的真实最新步骤时间戳（绝不使用 lastFetchAt / Date.now 伪造历史会话活跃时间） */
+function getLatestLiveStepTimestampMs(cid) {
+  const steps = appState.sessionCaches.get(cid)?.steps;
+  if (!Array.isArray(steps) || steps.length === 0) return 0;
+  let maxTs = 0;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const m = steps[i]?.metadata;
+    const iso = m?.completedAt || m?.finishedGeneratingAt || m?.createdAt;
+    if (!iso) continue;
+    const ts = fastParseIsoMs(iso);
+    if (Number.isFinite(ts) && ts > maxTs) {
+      maxTs = ts;
+      break;
+    }
+  }
+  return maxTs;
+}
+
+/** 根据已排序的步骤时间戳表，为缺失时间戳的 stepIdx 寻找最近邻或线性插值时间 */
+function resolveNearestStepTimestamp(stepTsMap, sortedStepIndices, targetStepIdx, fallbackTs) {
+  if (stepTsMap.has(targetStepIdx)) return stepTsMap.get(targetStepIdx);
+  if (!Array.isArray(sortedStepIndices) || sortedStepIndices.length === 0) return fallbackTs;
+  const firstIdx = sortedStepIndices[0];
+  if (targetStepIdx <= firstIdx) return stepTsMap.get(firstIdx);
+  const lastIdx = sortedStepIndices[sortedStepIndices.length - 1];
+  if (targetStepIdx >= lastIdx) return stepTsMap.get(lastIdx);
+
+  let lo = 0;
+  let hi = sortedStepIndices.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedStepIndices[mid] < targetStepIdx) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  const prevIdx = sortedStepIndices[Math.max(0, lo - 1)];
+  const nextIdx = sortedStepIndices[Math.min(sortedStepIndices.length - 1, lo)];
+  const prevTs = stepTsMap.get(prevIdx);
+  const nextTs = stepTsMap.get(nextIdx);
+  const span = nextIdx - prevIdx;
+  if (span <= 0) return prevTs;
+  const ratio = (targetStepIdx - prevIdx) / span;
+  return Math.round(prevTs + (nextTs - prevTs) * ratio);
+}
+
 /**
- * 极速会话发现引擎：
- * - 默认 24h / 7d 场景启用快速通道（fastMode）：直接复用 GetAllCascadeTrajectories 与轻量 SearchConversations
- *   返回的自带时间戳元数据，彻底省去每次打开弹窗发送 500+ 次 StatUri 请求的 I/O 瓶颈！
- * - 深度模式（30d / 长区间自选 / 手动强制刷新）：仅对尚未缓存过时间戳的新增无索引子代理 .db 执行增量 StatUri。
+ * 全量增量会话发现引擎：
+ * - 常规 24h / 7d 与深度 30d 均执行轻量 ReadDir 差集扫描，确保无摘要的纯 Subagent / Swarm `.db` 不会被漏算；
+ * - 已有官方摘要时间戳或静止超过窗口期的老 `.db` 直接复用缓存，避免重复 StatUri I/O；
+ * - 严禁使用 Date.now() 覆盖查看中的历史老会话 modTimeMs，防止历史 Token 被误计入近 24h。
  */
 async function discoverAllConversations(options = {}) {
   const { forceRefresh = false, rangeStartMs = Date.now() - 24 * 3600000 } = options;
@@ -57,9 +105,12 @@ async function discoverAllConversations(options = {}) {
     (!needDeepFsScan || !discoverConvsCache.fastMode)
   ) {
     if (activeIdSet.size > 0) {
-      const nowTouch = Date.now();
       for (const item of discoverConvsCache.list) {
-        if (activeIdSet.has(item.id)) item.modTimeMs = nowTouch;
+        if (!activeIdSet.has(item.id)) continue;
+        const liveTs = getLatestLiveStepTimestampMs(item.id);
+        if (liveTs > (item.modTimeMs || 0)) {
+          item.modTimeMs = liveTs;
+        }
       }
     }
     return discoverConvsCache.list;
@@ -67,7 +118,7 @@ async function discoverAllConversations(options = {}) {
 
   const searchLimit = needDeepFsScan ? 2500 : 300;
   const [sdRes, searchActiveRes, searchArchRes, allTrajRes] = await Promise.all([
-    needDeepFsScan ? callLsRpc('GetStandaloneDir', {}).catch(() => null) : Promise.resolve(null),
+    callLsRpc('GetStandaloneDir', {}).catch(() => null),
     callLsRpc('SearchConversations', {
       query: '',
       limit: searchLimit,
@@ -120,8 +171,8 @@ async function discoverAllConversations(options = {}) {
   const indexCacheConvs = loadGlobalIndexCache().convs || {};
   const statMap = new Map();
 
-  // 深度模式下仅对不在 metaMap 中（无摘要的纯子代理会话）且未缓存过静止状态的文件执行增量 StatUri
-  if (needDeepFsScan && sdRes?.standaloneDir) {
+  // 始终执行轻量 ReadDir 差集扫描：仅对不在 metaMap 中的纯子代理/无摘要新增或近期活跃 `.db` 发 StatUri
+  if (sdRes?.standaloneDir) {
     const baseDir = sdRes.standaloneDir.replace(/\\/g, '/').replace(/\/scratch\/?$/, '');
     const rdRes = await callLsRpc('ReadDir', {
       uri: `file:///${baseDir}/conversations`,
@@ -130,20 +181,19 @@ async function discoverAllConversations(options = {}) {
 
     const toStatEntries = [];
     const nowMs = Date.now();
+    const staleSkipAgeMs = needDeepFsScan ? Math.max(7 * 86400000, spanMs + 86400000) : 7 * 86400000;
     for (const ent of rdRes?.entries || []) {
       const uri = ent?.uri || '';
       const m = uri.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.db$/i);
       if (!m) continue;
       const cid = m[1];
 
-      // 若官方摘要已提供准确修改时间，直接使用，无需再发 StatUri！
       if (metaMap.has(cid) && (metaMap.get(cid).modTimeMs || 0) > 0 && !forceRefresh) {
         continue;
       }
 
       const cachedSt = dbStatCache[cid];
-      // 若历史老会话超过 7 天未活跃且已有缓存，非强制刷新时直接复用本地缓存的 mtime
-      if (!forceRefresh && cachedSt && cachedSt.m > 0 && nowMs - cachedSt.m > 7 * 86400000) {
+      if (!forceRefresh && cachedSt && cachedSt.m > 0 && nowMs - cachedSt.m > staleSkipAgeMs) {
         statMap.set(cid, { modTimeMs: cachedSt.m, sizeBytes: cachedSt.s || 0 });
         continue;
       }
@@ -189,13 +239,12 @@ async function discoverAllConversations(options = {}) {
   for (const id of allIds) {
     appState.knownConversationIds.add(id);
     const meta = metaMap.get(id);
-    const st = statMap.get(id) || (dbStatCache[id] ? { modTimeMs: dbStatCache[id].m, sizeBytes: dbStatCache[id].s } : null);
+    const st =
+      statMap.get(id) ||
+      (dbStatCache[id] ? { modTimeMs: dbStatCache[id].m, sizeBytes: dbStatCache[id].s } : null);
     const prevIdx = indexCacheConvs[id];
-    let modTimeMs = Math.max(st?.modTimeMs || 0, meta?.modTimeMs || 0, prevIdx?.m || 0);
-    if (activeIdSet.has(id)) {
-      const liveCache = appState.sessionCaches.get(id);
-      modTimeMs = Math.max(modTimeMs, liveCache?.lastFetchAt || Date.now());
-    }
+    const liveStepTs = getLatestLiveStepTimestampMs(id);
+    const modTimeMs = Math.max(st?.modTimeMs || 0, meta?.modTimeMs || 0, prevIdx?.m || 0, liveStepTs);
     list.push({
       id,
       modTimeMs,
@@ -215,8 +264,40 @@ async function discoverAllConversations(options = {}) {
   return list;
 }
 
-/** 将给定会话的 GeneratorMetadata 数组聚合为紧凑小时桶结构（供磁盘索引与内存实时直通共用） */
-function buildHourlyBucketsFromGmList(gmList, estimateTimestampMs) {
+function getOrCreateQuarterBucket(bucketMap, bucketEpoch, exactModel, thinkingLevel, provider) {
+  const thinkingKey = (thinkingLevel || 'default').toLowerCase();
+  const bKey = `${bucketEpoch}::${provider}::${exactModel}::${thinkingKey}`;
+  let b = bucketMap.get(bKey);
+  if (!b) {
+    b = [
+      bucketEpoch,       // 0: 15 分钟桶序号 (Math.floor(tsMs / QUARTER_HOUR_MS))
+      exactModel,        // 1: 官方具体型号
+      thinkingLevel || '', // 2: 思考等级
+      provider,          // 3: API Provider
+      0,                 // 4: valid calls
+      0,                 // 5: inTok
+      0,                 // 6: cacheReadTok
+      0,                 // 7: cacheCreateTok
+      0,                 // 8: outTok
+      0,                 // 9: thinkTok
+      0,                 // 10: ttftSumMs
+      0,                 // 11: ttftCount
+      0,                 // 12: streamDurMs
+      0,                 // 13: streamOutTok
+      0,                 // 14: modelDurMs (仅有效调用)
+      [],                // 15: ttftSamplesMs (仅有效调用)
+      0                  // 16: failedCalls (0-token 且耗时 > 0 的失败重试)
+    ];
+    bucketMap.set(bKey, b);
+  }
+  return b;
+}
+
+/**
+ * 将给定会话的 GeneratorMetadata（及可选 steps 以补采独立 modelUsage 如 /compact）
+ * 聚合为紧凑 15 分钟桶结构（供磁盘索引与内存实时直通共用）
+ */
+function buildQuarterBucketsFromData(gmList = [], estimateTimestampMs, options = {}) {
   const enumFallbackMap = new Map();
   for (let i = 0; i < gmList.length; i++) {
     const cm = gmList[i]?.chatModel;
@@ -242,7 +323,10 @@ function buildHourlyBucketsFromGmList(gmList, estimateTimestampMs) {
   }
 
   let latestResponseModel = '';
+  let latestThinkingLevel = '';
   const bucketMap = new Map();
+  const coveredMessageIds = new Set();
+  const coveredStepIndices = new Set();
 
   for (let i = 0; i < gmList.length; i++) {
     const gm = gmList[i];
@@ -275,41 +359,29 @@ function buildHourlyBucketsFromGmList(gmList, estimateTimestampMs) {
     if (rawEnum && isRealModelId(exactModel)) {
       enumFallbackMap.set(rawEnum, { exactModel, thinkingLevel });
     }
-    if (exactModel) latestResponseModel = exactModel;
+    if (exactModel && (stepTotalTok > 0 || !latestResponseModel)) latestResponseModel = exactModel;
+    if (thinkingLevel && (stepTotalTok > 0 || !latestThinkingLevel)) latestThinkingLevel = thinkingLevel;
 
     if (stepTotalTok <= 0 && modelDurSec <= 0) continue;
 
     const stepIndices = Array.isArray(gm.stepIndices) ? gm.stepIndices : [];
     const firstStepIdx = stepIndices.length > 0 ? stepIndices[0] : i;
     const reqTsMs = estimateTimestampMs(firstStepIdx, i, gmList.length);
-    const hourEpoch = Math.floor(reqTsMs / 3600000);
-    const thinkingKey = (thinkingLevel || 'default').toLowerCase();
-    const bKey = `${hourEpoch}::${provider}::${exactModel}::${thinkingKey}`;
+    const bucketEpoch = Math.floor(reqTsMs / QUARTER_HOUR_MS);
+    const b = getOrCreateQuarterBucket(bucketMap, bucketEpoch, exactModel, thinkingLevel, provider);
 
-    let b = bucketMap.get(bKey);
-    if (!b) {
-      b = [
-        hourEpoch,
-        exactModel,
-        thinkingLevel || '',
-        provider,
-        0, // 4: calls
-        0, // 5: inTok
-        0, // 6: cacheReadTok
-        0, // 7: cacheCreateTok
-        0, // 8: outTok
-        0, // 9: thinkTok
-        0, // 10: ttftSumMs
-        0, // 11: ttftCount
-        0, // 12: streamDurMs
-        0, // 13: streamOutTok
-        0, // 14: modelDurMs
-        [] // 15: ttftSamplesMs
-      ];
-      bucketMap.set(bKey, b);
+    if (stepTotalTok <= 0) {
+      // 0-token 失败/EOF 重试单独记录失败次数，绝不将耗时混入有效请求均值
+      b[16] += 1;
+      continue;
     }
 
-    if (stepTotalTok > 0) b[4] += 1;
+    if (usage.messageId) coveredMessageIds.add(usage.messageId);
+    for (let si = 0; si < stepIndices.length; si++) {
+      if (typeof stepIndices[si] === 'number') coveredStepIndices.add(stepIndices[si]);
+    }
+
+    b[4] += 1;
     b[5] += inTok;
     b[6] += cacheReadTok;
     b[7] += cacheCreateTok;
@@ -330,6 +402,72 @@ function buildHourlyBucketsFromGmList(gmList, estimateTimestampMs) {
     }
   }
 
+  // 若提供原始 steps 数组，补采未进入 generatorMetadata 的独立 modelUsage（如 /compact 压缩调用），双重去重
+  const steps = Array.isArray(options.steps) ? options.steps : null;
+  if (steps && steps.length > 0) {
+    for (let idx = 0; idx < steps.length; idx++) {
+      const s = steps[idx];
+      const mu = s?.metadata?.modelUsage;
+      if (!mu) continue;
+      if (mu.messageId && coveredMessageIds.has(mu.messageId)) continue;
+      if (!mu.messageId && coveredStepIndices.has(idx)) continue;
+
+      const inTok = parseInt(mu.inputTokens || '0', 10) || 0;
+      const cacheReadTok = parseInt(mu.cacheReadTokens || '0', 10) || 0;
+      const cacheCreateTok = parseInt(mu.cacheCreationInputTokens || '0', 10) || 0;
+      const outTok = parseInt(mu.outputTokens || mu.responseOutputTokens || '0', 10) || 0;
+      const thinkTok = parseInt(mu.thinkingOutputTokens || '0', 10) || 0;
+      if (inTok + cacheReadTok + cacheCreateTok + outTok <= 0) continue;
+
+      if (mu.messageId) coveredMessageIds.add(mu.messageId);
+      coveredStepIndices.add(idx);
+
+      let durSec = 0;
+      const startIso = s.metadata?.startedAt || s.metadata?.createdAt;
+      const endIso = s.metadata?.completedAt || s.metadata?.finishedGeneratingAt;
+      if (startIso && endIso) {
+        const d = (fastParseIsoMs(endIso) - fastParseIsoMs(startIso)) / 1000;
+        if (Number.isFinite(d) && d > 0 && d < 600) durSec = d;
+      }
+
+      const rawEnum = mu.model || s.metadata?.generatorModel || '';
+      const provider = formatProviderName(mu.apiProvider);
+      const { exactModel, thinkingLevel } = resolveExactModelInfo({
+        responseModel: mu.responseModel,
+        modelDisplayName: null,
+        rawModel: rawEnum,
+        explicitEffort: null,
+        enumFallback: rawEnum ? enumFallbackMap.get(rawEnum) : null,
+        latestFallbackModel: latestResponseModel || 'gemini'
+      });
+
+      const stepIso = endIso || startIso;
+      const parsedStepTs = stepIso ? fastParseIsoMs(stepIso) : NaN;
+      const reqTsMs =
+        Number.isFinite(parsedStepTs) && parsedStepTs > 0
+          ? parsedStepTs
+          : estimateTimestampMs(idx, gmList.length, Math.max(1, gmList.length));
+      const bucketEpoch = Math.floor(reqTsMs / QUARTER_HOUR_MS);
+      const b = getOrCreateQuarterBucket(
+        bucketMap,
+        bucketEpoch,
+        exactModel,
+        thinkingLevel || latestThinkingLevel,
+        provider
+      );
+
+      b[4] += 1;
+      b[5] += inTok;
+      b[6] += cacheReadTok;
+      b[7] += cacheCreateTok;
+      b[8] += outTok;
+      b[9] += thinkTok;
+      if (durSec > 0) {
+        b[14] += Math.round(durSec * 1000);
+      }
+    }
+  }
+
   return [...bucketMap.values()];
 }
 
@@ -345,9 +483,11 @@ async function indexSingleConversation(convInfo) {
   ]);
 
   let gmList = firstGmRes?.generatorMetadata || [];
-  if (gmList.length >= 500) {
+  // 与 cascade-sync 保持一致：单页 >= 50 条即按实际首页 pageSize 动态翻页，杜绝超长会话被静默截断
+  if (gmList.length >= 50) {
+    const pageSize = gmList.length;
     let offset = gmList.length;
-    for (let page = 0; page < 8; page++) {
+    for (let page = 0; page < 40; page++) {
       const nextResp = await callLsRpc('GetCascadeTrajectoryGeneratorMetadata', {
         cascadeId: id,
         generatorMetadataOffset: offset
@@ -356,7 +496,7 @@ async function indexSingleConversation(convInfo) {
       if (nextGm.length === 0) break;
       gmList = gmList.concat(nextGm);
       offset += nextGm.length;
-      if (nextGm.length < 500) break;
+      if (nextGm.length < Math.min(50, pageSize)) break;
     }
   }
 
@@ -382,10 +522,16 @@ async function indexSingleConversation(convInfo) {
   }
 
   let createdAtMs = md.createdAt ? fastParseIsoMs(md.createdAt) : convInfo.createdAtMs || 0;
+  const liveStepTs = getLatestLiveStepTimestampMs(id);
+  const metaModMs = md.lastModifiedTime ? fastParseIsoMs(md.lastModifiedTime) : 0;
+  let modTimeMs = Math.max(
+    convInfo.modTimeMs || 0,
+    Number.isFinite(metaModMs) ? metaModMs : 0,
+    liveStepTs
+  );
   if (!Number.isFinite(createdAtMs) || createdAtMs <= 0) {
-    createdAtMs = convInfo.modTimeMs || Date.now();
+    createdAtMs = modTimeMs || Date.now();
   }
-  let modTimeMs = convInfo.modTimeMs || createdAtMs;
   if (modTimeMs < createdAtMs) modTimeMs = createdAtMs;
 
   let maxStepIdx = Number(metaRes?.numSteps || 0) - 1;
@@ -397,23 +543,28 @@ async function indexSingleConversation(convInfo) {
   }
   maxStepIdx = Math.max(1, maxStepIdx);
 
-  const liveSteps = appState.sessionCaches.get(id)?.steps;
+  const liveCache = appState.sessionCaches.get(id);
+  const liveSteps = !liveCache?.evictedRaw && Array.isArray(liveCache?.steps) ? liveCache.steps : null;
   const exactStepTsMap = new Map();
-  if (Array.isArray(liveSteps) && liveSteps.length > 0) {
+  const sortedExactIndices = [];
+  if (liveSteps && liveSteps.length > 0) {
     for (let idx = 0; idx < liveSteps.length; idx++) {
       const m = liveSteps[idx]?.metadata;
       const iso = m?.completedAt || m?.finishedGeneratingAt || m?.createdAt;
       if (iso) {
         const ts = fastParseIsoMs(iso);
-        if (Number.isFinite(ts) && ts > 0) exactStepTsMap.set(idx, ts);
+        if (Number.isFinite(ts) && ts > 0) {
+          exactStepTsMap.set(idx, ts);
+          sortedExactIndices.push(idx);
+        }
       }
     }
   }
 
   const anchors = [{ step: 0, ts: createdAtMs }];
-  if (exactStepTsMap.size === 0 && modTimeMs - createdAtMs > 4 * 3600 * 1000 && maxStepIdx > 4) {
+  if (exactStepTsMap.size === 0 && modTimeMs - createdAtMs > 2 * 3600 * 1000 && maxStepIdx > 4) {
     const sampleSteps = [];
-    const sampleCount = 8;
+    const sampleCount = 12;
     for (let k = 1; k <= sampleCount; k++) {
       sampleSteps.push(Math.min(maxStepIdx, Math.round((maxStepIdx * k) / (sampleCount + 1))));
     }
@@ -444,7 +595,9 @@ async function indexSingleConversation(convInfo) {
       typeof stepIdx === 'number'
         ? stepIdx
         : Math.round((gmIdx / Math.max(1, totalGmLen - 1)) * maxStepIdx);
-    if (exactStepTsMap.has(resolvedStep)) return exactStepTsMap.get(resolvedStep);
+    if (sortedExactIndices.length > 0) {
+      return resolveNearestStepTimestamp(exactStepTsMap, sortedExactIndices, resolvedStep, modTimeMs);
+    }
     if (anchors.length <= 1 || maxStepIdx <= 0) return modTimeMs;
     if (resolvedStep <= anchors[0].step) return anchors[0].ts;
     const lastAnchor = anchors[anchors.length - 1];
@@ -461,15 +614,14 @@ async function indexSingleConversation(convInfo) {
     return modTimeMs;
   }
 
-  const buckets = buildHourlyBucketsFromGmList(gmList, estimateTimestampMs);
+  const buckets = buildQuarterBucketsFromData(gmList, estimateTimestampMs, { steps: liveSteps });
   const existingEntry = loadGlobalIndexCache().convs?.[id];
   const isCurrentlyActive = id === activeCascadeId || appState.visibleCascadeIds.has(id);
   const resolvedAcct =
-    isCurrentlyActive && appState.activeAccountId
+    isCurrentlyActive && appState.activeAccountId && liveStepTs > 0 && Date.now() - liveStepTs < 10 * 60 * 1000
       ? appState.activeAccountId
       : existingEntry?.acct || '';
 
-  // 顺带同步到面板元数据缓存，帮助分屏/子代理零额外请求识别身份
   appState.conversationMetaCache.set(id, {
     title,
     workspaceName,
@@ -480,7 +632,7 @@ async function indexSingleConversation(convInfo) {
   });
 
   return {
-    m: convInfo.modTimeMs,
+    m: modTimeMs,
     s: convInfo.sizeBytes,
     c: createdAtMs,
     t: title,
@@ -493,7 +645,7 @@ async function indexSingleConversation(convInfo) {
 }
 
 /**
- * 增量同步目标时间段内的跨会话使用索引（已彻底解耦移除配额请求，专注极速统计）
+ * 增量同步目标时间段内的跨会话使用索引（支持并发更宽区间 / 强制刷新自动排队续跑）
  */
 async function syncGlobalUsageData({
   rangeStartMs,
@@ -501,34 +653,59 @@ async function syncGlobalUsageData({
   forceRefresh = false,
   onProgress = null
 } = {}) {
-  if (appState.globalSyncInFlight) return appState.globalSyncInFlight;
+  const effectiveStart = rangeStartMs || Date.now() - 24 * 3600000;
+  if (appState.globalSyncInFlight) {
+    const needsFollowup =
+      !activeSyncMeta ||
+      effectiveStart < activeSyncMeta.rangeStartMs ||
+      (forceRefresh && !activeSyncMeta.forceRefresh);
+    if (needsFollowup) {
+      pendingSyncRequest = {
+        rangeStartMs: pendingSyncRequest
+          ? Math.min(pendingSyncRequest.rangeStartMs, effectiveStart)
+          : effectiveStart,
+        rangeEndMs: Math.max(pendingSyncRequest?.rangeEndMs || 0, rangeEndMs || Date.now()),
+        forceRefresh: Boolean(pendingSyncRequest?.forceRefresh || forceRefresh),
+        onProgress: onProgress || pendingSyncRequest?.onProgress || null
+      };
+    }
+    const firstRes = await appState.globalSyncInFlight;
+    if (pendingSyncRequest && !appState.globalSyncInFlight) {
+      const nextReq = pendingSyncRequest;
+      pendingSyncRequest = null;
+      return syncGlobalUsageData(nextReq);
+    }
+    return firstRes;
+  }
 
+  activeSyncMeta = { rangeStartMs: effectiveStart, forceRefresh: !!forceRefresh };
   appState.globalSyncInFlight = (async () => {
     const activeIdSet = new Set(appState.visibleCascadeIds);
     if (appState.activeCascadeId) activeIdSet.add(appState.activeCascadeId);
     const cache = loadGlobalIndexCache();
     const convList = await discoverAllConversations({
       forceRefresh,
-      rangeStartMs: rangeStartMs || Date.now() - 24 * 3600000
+      rangeStartMs: effectiveStart
     });
 
-    const lookbackFloorMs = (rangeStartMs || Date.now() - 24 * 3600000) - 12 * 3600 * 1000;
+    const lookbackFloorMs = effectiveStart - 12 * 3600 * 1000;
     const targets = [];
     let metaPatchedOnly = false;
 
     for (const conv of convList) {
       const existing = cache.convs[conv.id];
       const isVisibleActive = activeIdSet.has(conv.id);
-      const inTargetWindow = conv.modTimeMs >= lookbackFloorMs || isVisibleActive;
+      const inTargetWindow = conv.modTimeMs >= lookbackFloorMs;
       if (!inTargetWindow) continue;
 
       const isActiveStale =
-        isVisibleActive && (!existing || Date.now() - (existing.syncedAt || 0) > 5000);
+        isVisibleActive &&
+        (!existing || existing.m !== conv.modTimeMs || Date.now() - (existing.syncedAt || 0) > 15000);
       const isMetaChanged =
         !existing ||
         existing.m !== conv.modTimeMs ||
         (conv.sizeBytes > 0 && existing.s > 0 && existing.s !== conv.sizeBytes) ||
-        (forceRefresh && conv.modTimeMs >= lookbackFloorMs);
+        forceRefresh;
 
       if (isMetaChanged || isActiveStale) {
         targets.push(conv);
@@ -588,15 +765,25 @@ async function syncGlobalUsageData({
     };
   })().finally(() => {
     appState.globalSyncInFlight = null;
+    activeSyncMeta = null;
   });
 
-  return appState.globalSyncInFlight;
+  const res = await appState.globalSyncInFlight;
+  if (pendingSyncRequest && !appState.isDisposed) {
+    const nextReq = pendingSyncRequest;
+    pendingSyncRequest = null;
+    return syncGlobalUsageData(nextReq);
+  }
+  return res;
 }
 
 module.exports = {
   cleanWorkspaceDisplayName,
+  getLatestLiveStepTimestampMs,
+  resolveNearestStepTimestamp,
   discoverAllConversations,
-  buildHourlyBucketsFromGmList,
+  buildQuarterBucketsFromData,
+  buildHourlyBucketsFromGmList: buildQuarterBucketsFromData,
   indexSingleConversation,
   syncGlobalUsageData
 };

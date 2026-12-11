@@ -14,7 +14,9 @@ const {
 } = require('./virtual-steps');
 const {
   renderModelBreakdownItemsHtml,
-  renderQuotaAdvancedBodyHtml
+  renderToolBreakdownItemsHtml,
+  renderQuotaAdvancedBodyHtml,
+  renderContextAdvancedBodyHtml
 } = require('./cards');
 
 let popoverEl = null;
@@ -282,10 +284,42 @@ function ensurePopover() {
       return;
     }
 
+    // 会话统计高级面板内切换「请求步骤 / 工具耗时 Top」
+    const sessionTabBtn = e.target.closest?.('[data-hs-session-tab]');
+    if (sessionTabBtn) {
+      const nextTab = sessionTabBtn.getAttribute('data-hs-session-tab') === 'tools' ? 'tools' : 'steps';
+      if (appState.advancedExpanded.sessionTab !== nextTab) {
+        appState.advancedExpanded.sessionTab = nextTab;
+        popoverEl.querySelectorAll('[data-hs-session-tab]').forEach((b) => {
+          b.classList.toggle('active', b.getAttribute('data-hs-session-tab') === nextTab);
+        });
+        const colLabel = popoverEl.querySelector('[data-hs-session-adv-col]');
+        if (colLabel) {
+          colLabel.textContent = nextTab === 'tools' ? '次数 / 累计耗时' : 'TTFT / 完成用时';
+        }
+        const listEl = popoverEl.querySelector('[data-hs-adv-drawer="session"] .agy-hs-scroll-list');
+        const cid = resolveAnchorCascadeId(activeAnchorEl);
+        const curStats = cid ? appState.sessionCaches.get(cid)?.computed : null;
+        if (listEl && curStats) {
+          listEl._lastPlainSig = '';
+          listEl._vSteps = null;
+          listEl.scrollTop = 0;
+          if (nextTab === 'tools') {
+            listEl.innerHTML = renderToolBreakdownItemsHtml(curStats.toolBreakdown || []);
+          } else {
+            listEl._userScrolled = false;
+            mountOrUpdateSessionStepList(listEl, curStats.requestSteps || [], true);
+          }
+          refreshPopoverGeometryCache();
+        }
+      }
+      return;
+    }
+
     const advBtn = e.target.closest?.('[data-hs-adv-toggle]');
     if (!advBtn) return;
     const panelType = advBtn.getAttribute('data-hs-adv-toggle');
-    if (panelType !== 'session' && panelType !== 'token' && panelType !== 'quota') return;
+    if (panelType !== 'session' && panelType !== 'token' && panelType !== 'quota' && panelType !== 'context') return;
 
     appState.advancedExpanded[panelType] = !appState.advancedExpanded[panelType];
     const isOpen = appState.advancedExpanded[panelType];
@@ -340,20 +374,38 @@ function ensurePopover() {
       const cid = resolveAnchorCascadeId(activeAnchorEl);
       const curStats = cid ? appState.sessionCaches.get(cid)?.computed : null;
 
+      if (panelType === 'context') {
+        const ctxAdvBody = drawer.querySelector('[data-hs-ctx-adv-body]');
+        if (isOpen && ctxAdvBody && curStats) {
+          ctxAdvBody.innerHTML = renderContextAdvancedBodyHtml(curStats);
+        }
+        drawer.classList.toggle('agy-hs-adv-open', isOpen);
+        refreshPopoverGeometryCache();
+        setTimeout(refreshPopoverGeometryCache, 270);
+        return;
+      }
+
       if (isOpen && listEl && curStats) {
         if (panelType === 'session') {
-          listEl._userScrolled = false;
-          mountOrUpdateSessionStepList(listEl, curStats.requestSteps || [], true);
-          const syncBottom = () => {
-            if (!listEl._userScrolled) {
-              listEl.scrollTop = listEl.scrollHeight;
-              if (listEl._vSteps) updateVirtualStepListSlice(listEl, false);
-            }
-            refreshPopoverGeometryCache();
-          };
-          requestAnimationFrame(syncBottom);
-          setTimeout(syncBottom, 90);
-          setTimeout(syncBottom, 270);
+          if (appState.advancedExpanded.sessionTab === 'tools') {
+            listEl._vSteps = null;
+            listEl._lastPlainSig = '';
+            listEl.innerHTML = renderToolBreakdownItemsHtml(curStats.toolBreakdown || []);
+            setTimeout(refreshPopoverGeometryCache, 270);
+          } else {
+            listEl._userScrolled = false;
+            mountOrUpdateSessionStepList(listEl, curStats.requestSteps || [], true);
+            const syncBottom = () => {
+              if (!listEl._userScrolled) {
+                listEl.scrollTop = listEl.scrollHeight;
+                if (listEl._vSteps) updateVirtualStepListSlice(listEl, false);
+              }
+              refreshPopoverGeometryCache();
+            };
+            requestAnimationFrame(syncBottom);
+            setTimeout(syncBottom, 90);
+            setTimeout(syncBottom, 270);
+          }
         } else if (panelType === 'token') {
           listEl.innerHTML = renderModelBreakdownItemsHtml(curStats.modelBreakdown || []);
           setTimeout(refreshPopoverGeometryCache, 270);
@@ -414,6 +466,7 @@ function showPopover(anchorEl, htmlContent, panelKey = '') {
   appState.advancedExpanded.quota = false;
   appState.advancedExpanded.session = false;
   appState.advancedExpanded.token = false;
+  appState.advancedExpanded.context = false;
 
   activeAnchorEl = anchorEl;
   anchorEl.classList.add('agy-hs-pill-active');
@@ -456,6 +509,7 @@ function hidePopoverImmediate() {
   appState.advancedExpanded.quota = false;
   appState.advancedExpanded.session = false;
   appState.advancedExpanded.token = false;
+  appState.advancedExpanded.context = false;
   if (activeAnchorEl) {
     activeAnchorEl.classList.remove('agy-hs-pill-active');
     activeAnchorEl.setAttribute('aria-expanded', 'false');

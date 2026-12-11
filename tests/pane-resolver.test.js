@@ -210,3 +210,64 @@ test('SPA 导航监听：捕获 history.pushState 退出会话，卸载时精确
   dispose();
   assert.equal(window.history.pushState, origPush);
 });
+
+test('新建对话页含侧边栏历史会话与顶层 Fiber/Hook 残留 UUID：严格判定为 new-chat 不误绑', () => {
+  const { document } = createMockEnvironment('http://localhost:8908/');
+  const { appState, recordObservedCascadeId } = require('../src/frontend/core/state');
+  const {
+    discoverActivePanes,
+    resetResolverInternalCaches
+  } = require('../src/frontend/services/pane-resolver');
+
+  resetResolverInternalCaches();
+  recordObservedCascadeId(UUID_A);
+  recordObservedCascadeId(UUID_B);
+  appState.activeCascadeId = UUID_A;
+
+  const appShell = document.createElement('div');
+  const shellFiber = attachFiber(appShell, { lastConversationId: UUID_A, selectedCascadeId: UUID_B }, null, appShell);
+  shellFiber.memoizedState = { memoizedState: UUID_A, next: null };
+
+  const sidebar = document.createElement('aside');
+  const sideItem = document.createElement('div');
+  sideItem.setAttribute('data-conversation-id', UUID_A);
+  const sideLink = document.createElement('a');
+  sideLink.setAttribute('href', `/c/${UUID_A}`);
+  sidebar.appendChild(sideItem);
+  sidebar.appendChild(sideLink);
+
+  const main = document.createElement('main');
+  const emptyHeader = document.createElement('div');
+  emptyHeader.setAttribute('data-main-content-header', 'true');
+  const summaryBtn = document.createElement('button');
+  summaryBtn.id = 'agy-hs-global-summary-btn';
+  summaryBtn.textContent = '用量汇总';
+  const placeholderTitle = document.createElement('span');
+  placeholderTitle.textContent = '新建对话';
+  emptyHeader.appendChild(placeholderTitle);
+  emptyHeader.appendChild(summaryBtn);
+
+  // 模拟隐藏保活的旧对话节点（aria-hidden="true"）
+  const hiddenWrap = document.createElement('div');
+  hiddenWrap.setAttribute('aria-hidden', 'true');
+  const hiddenTurn = document.createElement('div');
+  hiddenTurn.className = 'scroll-mt-4';
+  hiddenWrap.appendChild(hiddenTurn);
+
+  const inputBox = document.createElement('div');
+  inputBox.setAttribute('data-testid', 'agent-input-box');
+  attachFiber(inputBox, {}, shellFiber, inputBox);
+
+  main.appendChild(emptyHeader);
+  main.appendChild(hiddenWrap);
+  main.appendChild(inputBox);
+  appShell.appendChild(sidebar);
+  appShell.appendChild(main);
+  document.body.appendChild(appShell);
+
+  const panes = discoverActivePanes();
+  assert.equal(panes.length, 1);
+  assert.equal(panes[0].paneKind, 'new-chat');
+  assert.equal(panes[0].cascadeId, null);
+  assert.equal(panes[0].resolutionSource, 'new-chat-guard');
+});

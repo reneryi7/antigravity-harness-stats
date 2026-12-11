@@ -4,13 +4,15 @@
 const EXT_VERSION =
   typeof __AGY_HS_BUILD_VERSION__ === 'string' && __AGY_HS_BUILD_VERSION__
     ? __AGY_HS_BUILD_VERSION__
-    : '1.6.0';
+    : '1.7.0';
 
-const GLOBAL_CACHE_STORAGE_KEY = 'agy_hs_global_usage_index_v2';
+const GLOBAL_CACHE_STORAGE_KEY = 'agy_hs_global_usage_index_v3';
 const DB_STAT_CACHE_STORAGE_KEY = 'agy_hs_db_stat_cache_v1';
 const USER_SETTINGS_STORAGE_KEY = 'agy_hs_user_settings_v1';
 const SHARED_QUOTA_STORAGE_KEY = 'agy_hs_shared_quota_v1';
-const ACCOUNT_USAGE_STORAGE_KEY = 'agy_hs_account_usage_v1';
+const ACCOUNT_USAGE_STORAGE_KEY = 'agy_hs_account_usage_v2';
+/** 时间序列索引与账号账本聚合桶宽（15 分钟，兼顾存储紧凑与 5h/24h 边界精度） */
+const QUARTER_HOUR_MS = 15 * 60 * 1000;
 
 const STYLE_ID = 'agy-harness-stats-styles';
 const BOTTOM_BAR_ID = 'agy-harness-bottom-bar';
@@ -32,9 +34,11 @@ const DEFAULT_USER_SETTINGS = Object.freeze({
   quotaWarnThreshold: 20,      // 10 | 15 | 20 | 30 (%)
   showTopSummaryBtn: true,     // 顶栏「用量汇总」入口按钮
   showQuotaPill: true,         // 底栏第 1 胶囊：实时账号额度 (5h / 周额度)
+  showQuotaOnNewChat: true,    // 空白新建对话页是否保留实时账号额度胶囊
   showSessionPill: true,       // 底栏第 2 胶囊：会话统计
   showTokenPill: true,         // 底栏第 3 胶囊：Token 用量
   showContextPill: true,       // 底栏第 4 胶囊：上下文已用
+  showContextTokensInPill: false, // 上下文胶囊附带简写 Token 用量（如 24.5% · 125.4K）
   showTurnBadges: true,        // 每轮 AI 回复底部用量与时间徽标
   maskAccountIdentity: false   // 隐私保护模式（适配 v2.38 录屏/投屏，隐藏账号名称与邮箱）
 });
@@ -46,6 +50,7 @@ module.exports = {
   USER_SETTINGS_STORAGE_KEY,
   SHARED_QUOTA_STORAGE_KEY,
   ACCOUNT_USAGE_STORAGE_KEY,
+  QUARTER_HOUR_MS,
   STYLE_ID,
   BOTTOM_BAR_ID,
   BOTTOM_BAR_CLASS,

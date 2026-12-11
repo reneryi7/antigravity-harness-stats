@@ -190,8 +190,12 @@ function renderAllToDom(options = {}) {
   } else if (primaryNormalCid || firstAnyCid) {
     appState.activeCascadeId = primaryNormalCid || firstAnyCid;
   } else {
-    // 没有任何可见对话分屏（例如已退回新建会话界面）时，严格清空 activeCascadeId，杜绝旧会话残留
+    // 没有任何可见对话分屏（例如已退回新建会话界面）时，严格清空 activeCascadeId 并关闭残留的会话级浮层
     appState.activeCascadeId = null;
+    const pop = getPopoverElement();
+    if (pop && pop.style.display === 'block' && pop.dataset.hsActiveKey !== 'quota') {
+      hidePopoverImmediate();
+    }
   }
 
   // 对尚未拉取或原始数组已被淘汰的可见分屏，自动触发按 ID 并发增量同步
@@ -428,7 +432,8 @@ function bootstrap() {
       if (
         !document.querySelector(`.${BOTTOM_BAR_HOST_CLASS}`) &&
         document.querySelector('[data-testid="agent-input-box"]') &&
-        getSettings().showQuotaPill
+        getSettings().showQuotaPill &&
+        getSettings().showQuotaOnNewChat
       ) {
         renderAllToDom();
       }

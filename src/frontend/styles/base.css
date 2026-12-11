@@ -71,7 +71,7 @@
 }
 
 /* 分屏窄栏容器查询自适应（无需 JS 测量，拖曳分屏分隔线即时响应） */
-@container agy-hs-bar (max-width: 520px) {
+@container agy-hs-bar (max-width: 580px) {
   .agy-hs-bottom-bar {
     gap: 5px;
     padding: 0 4px 2px 4px;
@@ -83,7 +83,7 @@
   }
 }
 
-@container agy-hs-bar (max-width: 410px) {
+@container agy-hs-bar (max-width: 460px) {
   .agy-hs-bottom-bar {
     gap: 4px;
   }
