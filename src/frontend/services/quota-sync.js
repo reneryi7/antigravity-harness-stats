@@ -20,7 +20,15 @@ const {
 let quotaRefreshThrottleTimer = null;
 let quotaPeriodicTimer = null;
 let quotaBootTimer = null;
+let quotaRefetchQueued = false;
 let lastAccountFetchAt = 0;
+
+const QUOTA_FRESH_CACHE_MS = 6000;
+const QUOTA_STALE_THROTTLE_MS = 500;
+const QUOTA_INFLIGHT_FOLLOWUP_MS = 350;
+const QUOTA_PERIODIC_INTERVAL_MS = 30000;
+const QUOTA_SHARED_REUSE_MS = 22000;
+const QUOTA_VISIBLE_REFRESH_MS = 15000;
 
 /** 轻量拉取当前登录账号信息（用于多账号隔离归因，低频节流每 5 分钟或强制刷新时拉取） */
 async function fetchCurrentAccountInfoIfNeeded(force = false) {
@@ -66,14 +74,20 @@ async function fetchOfficialQuotaSummary(force = false) {
     !force &&
     !globalQuotaCache.stale &&
     globalQuotaCache.data &&
-    now - globalQuotaCache.fetchedAt < 12000
+    now - globalQuotaCache.fetchedAt < QUOTA_FRESH_CACHE_MS
   ) {
     return globalQuotaCache.data;
   }
   if (globalQuotaCache.fetchingPromise) {
+    if (force) {
+      quotaRefetchQueued = true;
+      globalQuotaCache.stale = true;
+    }
     return globalQuotaCache.fetchingPromise;
   }
 
+  quotaRefetchQueued = false;
+  globalQuotaCache.stale = false;
   globalQuotaCache.fetchingPromise = (async () => {
     try {
       const [resp, modelCfgResp, accountInfo] = await Promise.all([
@@ -100,7 +114,9 @@ async function fetchOfficialQuotaSummary(force = false) {
       };
       globalQuotaCache.data = nextData;
       globalQuotaCache.fetchedAt = fetchedAt;
-      globalQuotaCache.stale = false;
+      if (!quotaRefetchQueued) {
+        globalQuotaCache.stale = false;
+      }
       globalQuotaCache.error = '';
 
       saveSharedQuotaToStorage(nextData);
@@ -113,6 +129,17 @@ async function fetchOfficialQuotaSummary(force = false) {
       return globalQuotaCache.data;
     } finally {
       globalQuotaCache.fetchingPromise = null;
+      if (quotaRefetchQueued && !appState.isDisposed && getSettings().showQuotaPill) {
+        quotaRefetchQueued = false;
+        if (!isDocumentHidden() && !quotaRefreshThrottleTimer) {
+          quotaRefreshThrottleTimer = setTimeout(() => {
+            quotaRefreshThrottleTimer = null;
+            if (!appState.isDisposed && !isDocumentHidden()) {
+              fetchOfficialQuotaSummary(true);
+            }
+          }, QUOTA_INFLIGHT_FOLLOWUP_MS);
+        }
+      }
     }
   })();
 
@@ -125,13 +152,17 @@ async function fetchOfficialQuotaSummary(force = false) {
 function markOfficialQuotaStale() {
   appState.globalQuotaCache.stale = true;
   if (appState.isDisposed || !getSettings().showQuotaPill) return;
+  if (appState.globalQuotaCache.fetchingPromise) {
+    quotaRefetchQueued = true;
+    return;
+  }
   if (quotaRefreshThrottleTimer) return;
 
   quotaRefreshThrottleTimer = setTimeout(() => {
     quotaRefreshThrottleTimer = null;
     if (appState.isDisposed || isDocumentHidden()) return;
     fetchOfficialQuotaSummary(true);
-  }, 1500);
+  }, QUOTA_STALE_THROTTLE_MS);
 }
 
 /**
@@ -143,7 +174,7 @@ function initQuotaSyncService() {
   if (shared && Array.isArray(shared.groups)) {
     appState.globalQuotaCache.data = shared;
     appState.globalQuotaCache.fetchedAt = shared.fetchedAt || 0;
-    appState.globalQuotaCache.stale = Date.now() - (shared.fetchedAt || 0) > 25000;
+    appState.globalQuotaCache.stale = Date.now() - (shared.fetchedAt || 0) > QUOTA_VISIBLE_REFRESH_MS;
     if (shared.account?.id) {
       appState.activeAccountId = shared.account.id;
       appState.activeAccountInfo = shared.account;
@@ -151,22 +182,26 @@ function initQuotaSyncService() {
     }
   }
 
-  // 2. 若尚无新鲜缓存，启动后 280ms 静默拉取首次配额
+  // 2. 若尚无新鲜缓存，启动后 120ms 静默拉取首次配额
   if (!appState.globalQuotaCache.data || appState.globalQuotaCache.stale) {
     quotaBootTimer = setTimeout(() => {
       quotaBootTimer = null;
       if (!appState.isDisposed && getSettings().showQuotaPill) {
         fetchOfficialQuotaSummary(false);
       }
-    }, 280);
+    }, 120);
   }
 
-  // 3. 前台可见窗口每 90 秒低频巡检一次（先校验跨窗口共享快照新鲜度避免多开重复强刷，后台隐藏态 0 功耗跳过）
+  // 3. 前台可见窗口每 30 秒低频巡检一次（跨窗口复用 22 秒内共享快照去重，后台隐藏态 0 功耗跳过）
   if (quotaPeriodicTimer) clearInterval(quotaPeriodicTimer);
   quotaPeriodicTimer = setInterval(() => {
     if (appState.isDisposed || isDocumentHidden() || !getSettings().showQuotaPill) return;
     const shared = loadSharedQuotaFromStorage();
-    if (shared && Array.isArray(shared.groups) && Date.now() - (shared.fetchedAt || 0) < 75000) {
+    if (
+      shared &&
+      Array.isArray(shared.groups) &&
+      Date.now() - (shared.fetchedAt || 0) < QUOTA_SHARED_REUSE_MS
+    ) {
       if ((shared.fetchedAt || 0) > (appState.globalQuotaCache.fetchedAt || 0)) {
         appState.globalQuotaCache.data = shared;
         appState.globalQuotaCache.fetchedAt = shared.fetchedAt;
@@ -179,19 +214,20 @@ function initQuotaSyncService() {
       return;
     }
     fetchOfficialQuotaSummary(true);
-  }, 90000);
+  }, QUOTA_PERIODIC_INTERVAL_MS);
 }
 
-/** 窗口切回前台时若配额已陈旧（> 60s 或已标记 stale），触发一次静默同步 */
+/** 窗口切回前台或重获焦点时若配额已陈旧（> 15s 或已标记 stale），触发一次静默同步 */
 function refreshQuotaOnVisibleIfNeeded() {
   if (appState.isDisposed || isDocumentHidden() || !getSettings().showQuotaPill) return;
   const qc = appState.globalQuotaCache;
-  if (!qc.data || qc.stale || Date.now() - qc.fetchedAt > 60000) {
+  if (!qc.data || qc.stale || Date.now() - qc.fetchedAt > QUOTA_VISIBLE_REFRESH_MS) {
     fetchOfficialQuotaSummary(true);
   }
 }
 
 function disposeQuotaSyncService() {
+  quotaRefetchQueued = false;
   if (quotaRefreshThrottleTimer) {
     clearTimeout(quotaRefreshThrottleTimer);
     quotaRefreshThrottleTimer = null;

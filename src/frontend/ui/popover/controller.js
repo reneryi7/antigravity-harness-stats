@@ -554,14 +554,14 @@ function createPillButton(key) {
     }
     if (key === 'quota') {
       const qc = appState.globalQuotaCache;
-      if (!qc.data || qc.stale || Date.now() - qc.fetchedAt > 15000) {
+      if (!qc.data || qc.stale || Date.now() - qc.fetchedAt > 8000) {
         fetchOfficialQuotaSummary(true);
       }
-    } else if (key === 'context') {
+    } else if (key === 'session' || key === 'token' || key === 'context') {
       const cid = resolveAnchorCascadeId(btn);
       const cache = cid ? appState.sessionCaches.get(cid) : null;
-      if (cid && (!cache || Date.now() - cache.lastFetchAt > 1500)) {
-        triggerSync(cid, 30);
+      if (cid && (!cache || Date.now() - cache.lastFetchAt > 800)) {
+        triggerSync(cid, 20);
       }
     }
     if (typeof btn._getPopoverHtml === 'function') {

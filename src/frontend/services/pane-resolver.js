@@ -648,6 +648,33 @@ function extractPaneTitleFromHeader(headerEl) {
   return finalTitle;
 }
 
+/** 判断面板当前是否处于模型生成/执行态（兼容多版本停止/加载按钮标识，避免在空闲新建页误判） */
+function isPaneGeneratingDom(rootEl, inputBoxEl = null) {
+  if (
+    rootEl?.querySelector?.(
+      '[data-testid="input-cancel-button"], [data-testid="send-button-loading"], [data-testid="stop-generation-button"], [data-testid="cancel-cascade-button"]'
+    )
+  ) {
+    return true;
+  }
+  const scope = inputBoxEl || rootEl?.querySelector?.('[data-testid="agent-input-box"]');
+  if (scope?.querySelectorAll) {
+    const btns = scope.querySelectorAll('button');
+    for (let i = 0; i < btns.length; i++) {
+      const btn = btns[i];
+      if (!isElementVisible(btn)) continue;
+      const label = `${btn.getAttribute?.('aria-label') || ''} ${btn.getAttribute?.('title') || ''}`.trim();
+      if (
+        label &&
+        /停止生成|停止响应|取消生成|^停止$|^stop(?:\s|$)|stop generating|cancel generation/i.test(label)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** 判断输入框是否处于禁用/只读态（子代理视图特征） */
 function isDisabledSubagentComposer(inputBoxEl) {
   if (!inputBoxEl) return false;
@@ -960,9 +987,7 @@ function discoverActivePanes() {
 
   for (let i = 0; i < panes.length; i++) {
     const pane = panes[i];
-    pane.isGenerating = Boolean(
-      pane.rootEl?.querySelector?.('[data-testid="input-cancel-button"], [data-testid="send-button-loading"]')
-    );
+    pane.isGenerating = isPaneGeneratingDom(pane.rootEl, pane.inputBoxEl);
 
     // 空白新建页前置门禁：既无可见消息轮次/工具栏、也无有效对话标题、非生成态且非禁用态子代理输入框时，
     // 严格判定为 new-chat，绝不向下扫描侧边栏或向上穿越全局 React Fiber 误抓历史会话 ID
@@ -1191,6 +1216,7 @@ module.exports = {
   extractTurnMatchHintFromFiber,
   extractCascadeIdFromPaneDom,
   extractPaneTitleFromHeader,
+  isPaneGeneratingDom,
   ensureConversationTitleIndex,
   fetchPaneMetadataIfNeeded,
   discoverActivePanes,

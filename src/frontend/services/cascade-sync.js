@@ -65,7 +65,7 @@ function buildCascadeDataSignature(steps = [], gmList = []) {
     if (!s) continue;
     const m = s.metadata;
     const mu = m?.modelUsage;
-    tailStepPart += `|${i}:${s.status || ''}:${m?.completedAt || m?.finishedGeneratingAt || ''}:${mu?.inputTokens || ''}:${mu?.cacheReadTokens || ''}:${mu?.outputTokens || ''}:${s.checkpoint?.sessionSummary?.length || 0}`;
+    tailStepPart += `|${i}:${s.type || ''}:${s.status || ''}:${m?.startedAt || ''}:${m?.completedAt || m?.finishedGeneratingAt || ''}:${mu?.inputTokens || ''}:${mu?.cacheReadTokens || ''}:${mu?.outputTokens || ''}:${s.checkpoint?.sessionSummary?.length || 0}`;
   }
   let tailGmPart = '';
   const gStart = Math.max(0, gLen - 3);
@@ -101,6 +101,7 @@ async function syncCascadeData(cascadeId, forceFull = false) {
       isHydrated: preservedHydrated,
       lastDataSig: '',
       dataChanged: false,
+      lastChangedAt: 0,
       fetching: false,
       lastFetchAt: 0
     };
@@ -200,6 +201,7 @@ async function syncCascadeData(cascadeId, forceFull = false) {
 
     cache.lastDataSig = nextSig;
     cache.dataChanged = true;
+    cache.lastChangedAt = cache.lastFetchAt;
     cache.computed = computeTrajectoryStats(cache.steps, cache.generatorMetadata);
     pruneSessionCachesLru();
 
