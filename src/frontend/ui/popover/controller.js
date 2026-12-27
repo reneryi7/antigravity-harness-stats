@@ -8,6 +8,7 @@ const { triggerSync } = require('../../services/sync-scheduler');
 const { fetchOfficialQuotaSummary } = require('../../services/quota-sync');
 const { resolveQuotaViewModel } = require('../../engines/official-quota');
 const { syncGlobalUsageData } = require('../../engines/global-usage');
+const { applyColorSchemeToRoot } = require('../theme-sync');
 const {
   updateVirtualStepListSlice,
   mountOrUpdateSessionStepList
@@ -33,7 +34,39 @@ let pointerMoveRaf = null;
 let pointerMoveBound = false;
 let scrollTrackRaf = null;
 let scrollTrackBound = false;
+let escapeKeyBound = false;
 let quotaCountdownTimer = null;
+const popoverAuxTimers = new Set();
+const popoverAuxRafs = new Set();
+
+function schedulePopoverTimer(fn, delayMs) {
+  const id = setTimeout(() => {
+    popoverAuxTimers.delete(id);
+    if (!appState.isDisposed) fn();
+  }, delayMs);
+  popoverAuxTimers.add(id);
+  return id;
+}
+
+function schedulePopoverRaf(fn) {
+  const id = requestAnimationFrame(() => {
+    popoverAuxRafs.delete(id);
+    if (!appState.isDisposed) fn();
+  });
+  popoverAuxRafs.add(id);
+  return id;
+}
+
+function clearPopoverAuxTimers() {
+  for (const id of popoverAuxTimers) {
+    clearTimeout(id);
+  }
+  popoverAuxTimers.clear();
+  for (const id of popoverAuxRafs) {
+    cancelAnimationFrame(id);
+  }
+  popoverAuxRafs.clear();
+}
 
 function resolveAnchorCascadeId(anchorEl) {
   return (
@@ -83,36 +116,69 @@ function startQuotaCountdownTicker() {
   }, 1000);
 }
 
-/** 仅在浮层打开期间动态挂载 pointermove 与 scroll 捕获监听，平时 0 开销 */
-function bindPointerMoveIfNeeded() {
-  if (typeof window === 'undefined') return;
-  if (!pointerMoveBound) {
-    pointerMoveBound = true;
-    window.addEventListener('pointermove', onWinPointerMove, { passive: true });
+/** 浮层打开期间响应 Escape 键立即关闭（键盘聚焦在浮层内时还原焦点至触发胶囊） */
+function onDocKeyDown(e) {
+  if (!e || e.key !== 'Escape') return;
+  if (!popoverEl || popoverEl.style.display !== 'block') return;
+  const anchorToRestore = activeAnchorEl;
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  const shouldRestoreFocus = Boolean(
+    anchorToRestore &&
+      activeEl &&
+      (popoverEl.contains(activeEl) || activeEl === anchorToRestore)
+  );
+  e.preventDefault?.();
+  e.stopPropagation?.();
+  hidePopoverImmediate();
+  if (shouldRestoreFocus && anchorToRestore.isConnected) {
+    try {
+      anchorToRestore.focus?.({ preventScroll: true });
+    } catch {
+      anchorToRestore.focus?.();
+    }
   }
-  if (!scrollTrackBound) {
-    scrollTrackBound = true;
-    window.addEventListener('scroll', onWinScrollCapture, { capture: true, passive: true });
+}
+
+/** 仅在浮层打开期间动态挂载 pointermove、scroll 与 Escape 捕获监听，平时 0 开销 */
+function bindPointerMoveIfNeeded() {
+  if (typeof window !== 'undefined') {
+    if (!pointerMoveBound) {
+      pointerMoveBound = true;
+      window.addEventListener('pointermove', onWinPointerMove, { passive: true });
+    }
+    if (!scrollTrackBound) {
+      scrollTrackBound = true;
+      window.addEventListener('scroll', onWinScrollCapture, { capture: true, passive: true });
+    }
+  }
+  if (typeof document !== 'undefined' && !escapeKeyBound) {
+    escapeKeyBound = true;
+    document.addEventListener('keydown', onDocKeyDown, true);
   }
 }
 
 function unbindPointerMoveIfNeeded() {
-  if (typeof window === 'undefined') return;
-  if (pointerMoveBound) {
-    pointerMoveBound = false;
-    window.removeEventListener('pointermove', onWinPointerMove);
-    if (pointerMoveRaf) {
-      cancelAnimationFrame(pointerMoveRaf);
-      pointerMoveRaf = null;
+  if (typeof window !== 'undefined') {
+    if (pointerMoveBound) {
+      pointerMoveBound = false;
+      window.removeEventListener('pointermove', onWinPointerMove);
+      if (pointerMoveRaf) {
+        cancelAnimationFrame(pointerMoveRaf);
+        pointerMoveRaf = null;
+      }
+    }
+    if (scrollTrackBound) {
+      scrollTrackBound = false;
+      window.removeEventListener('scroll', onWinScrollCapture, true);
+      if (scrollTrackRaf) {
+        cancelAnimationFrame(scrollTrackRaf);
+        scrollTrackRaf = null;
+      }
     }
   }
-  if (scrollTrackBound) {
-    scrollTrackBound = false;
-    window.removeEventListener('scroll', onWinScrollCapture, true);
-    if (scrollTrackRaf) {
-      cancelAnimationFrame(scrollTrackRaf);
-      scrollTrackRaf = null;
-    }
+  if (typeof document !== 'undefined' && escapeKeyBound) {
+    escapeKeyBound = false;
+    document.removeEventListener('keydown', onDocKeyDown, true);
   }
 }
 
@@ -222,6 +288,7 @@ function ensurePopover() {
   popoverEl.setAttribute('translate', 'no');
   popoverEl.setAttribute('data-i18n-translated', 'skip');
   popoverEl.style.display = 'none';
+  applyColorSchemeToRoot(popoverEl);
 
   popoverEl.addEventListener('pointerenter', () => {
     if (hideTimer) {
@@ -239,25 +306,16 @@ function ensurePopover() {
     e.stopPropagation();
   });
 
+  // 仅以 passive 模式感知用户在列表内的手动滚动意图，绝不 preventDefault 劫持原生触控板惯性滚动（滚动隔离交由 CSS overscroll-behavior: contain）
   popoverEl.addEventListener(
     'wheel',
     (e) => {
-      const scrollList = e.target.closest?.('.agy-hs-scroll-list');
-      if (!scrollList) {
-        e.stopPropagation();
-        e.preventDefault();
-        return;
-      }
-      e.stopPropagation();
-      e.preventDefault();
-      scrollList._userScrolled = true;
-      const factor = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? scrollList.clientHeight : 1;
-      scrollList.scrollTop += e.deltaY * factor;
-      if (scrollList._vSteps) {
-        updateVirtualStepListSlice(scrollList, false);
+      const scrollList = e.target?.closest?.('.agy-hs-scroll-list');
+      if (scrollList) {
+        scrollList._userScrolled = true;
       }
     },
-    { passive: false }
+    { passive: true }
   );
 
   popoverEl.addEventListener('click', (e) => {
@@ -361,9 +419,9 @@ function ensurePopover() {
               })
               .catch(() => {});
           }
-          setTimeout(refreshPopoverGeometryCache, 270);
+          schedulePopoverTimer(refreshPopoverGeometryCache, 270);
         } else {
-          setTimeout(refreshPopoverGeometryCache, 270);
+          schedulePopoverTimer(refreshPopoverGeometryCache, 270);
         }
         drawer.classList.toggle('agy-hs-adv-open', isOpen);
         refreshPopoverGeometryCache();
@@ -381,7 +439,7 @@ function ensurePopover() {
         }
         drawer.classList.toggle('agy-hs-adv-open', isOpen);
         refreshPopoverGeometryCache();
-        setTimeout(refreshPopoverGeometryCache, 270);
+        schedulePopoverTimer(refreshPopoverGeometryCache, 270);
         return;
       }
 
@@ -391,27 +449,28 @@ function ensurePopover() {
             listEl._vSteps = null;
             listEl._lastPlainSig = '';
             listEl.innerHTML = renderToolBreakdownItemsHtml(curStats.toolBreakdown || []);
-            setTimeout(refreshPopoverGeometryCache, 270);
+            schedulePopoverTimer(refreshPopoverGeometryCache, 270);
           } else {
             listEl._userScrolled = false;
             mountOrUpdateSessionStepList(listEl, curStats.requestSteps || [], true);
             const syncBottom = () => {
+              if (!listEl.isConnected) return;
               if (!listEl._userScrolled) {
                 listEl.scrollTop = listEl.scrollHeight;
                 if (listEl._vSteps) updateVirtualStepListSlice(listEl, false);
               }
               refreshPopoverGeometryCache();
             };
-            requestAnimationFrame(syncBottom);
-            setTimeout(syncBottom, 90);
-            setTimeout(syncBottom, 270);
+            schedulePopoverRaf(syncBottom);
+            schedulePopoverTimer(syncBottom, 90);
+            schedulePopoverTimer(syncBottom, 270);
           }
         } else if (panelType === 'token') {
           listEl.innerHTML = renderModelBreakdownItemsHtml(curStats.modelBreakdown || []);
-          setTimeout(refreshPopoverGeometryCache, 270);
+          schedulePopoverTimer(refreshPopoverGeometryCache, 270);
         }
       } else {
-        setTimeout(refreshPopoverGeometryCache, 270);
+        schedulePopoverTimer(refreshPopoverGeometryCache, 270);
       }
 
       drawer.classList.toggle('agy-hs-adv-open', isOpen);
@@ -475,6 +534,7 @@ function showPopover(anchorEl, htmlContent, panelKey = '') {
   const resolvedKey = panelKey || anchorEl.dataset.hsKey || '';
   pop._lastStatsSig = '';
   pop.dataset.hsActiveKey = resolvedKey;
+  applyColorSchemeToRoot(pop);
   pop.innerHTML = typeof htmlContent === 'function' ? htmlContent() : htmlContent;
   pop.style.display = 'block';
 
@@ -488,7 +548,7 @@ function showPopover(anchorEl, htmlContent, panelKey = '') {
   positionPopoverRelativeToAnchor(pop, anchorEl);
   refreshPopoverGeometryCache();
 
-  requestAnimationFrame(() => {
+  schedulePopoverRaf(() => {
     if (pop.style.display === 'block') {
       pop.classList.add('agy-hs-popover-visible');
     }
@@ -497,6 +557,7 @@ function showPopover(anchorEl, htmlContent, panelKey = '') {
 
 function hidePopoverImmediate() {
   clearHoverIntentTimer();
+  clearPopoverAuxTimers();
   stopQuotaCountdownTicker();
   unbindPointerMoveIfNeeded();
   if (hideTimer) {
@@ -546,22 +607,24 @@ function createPillButton(key) {
   btn.setAttribute('aria-expanded', 'false');
   btn.dataset.hsKey = key;
 
-  const openForBtn = () => {
+  const openForBtn = (opts = {}) => {
     clearHoverIntentTimer();
     if (hideTimer) {
       clearTimeout(hideTimer);
       hideTimer = null;
     }
-    if (key === 'quota') {
-      const qc = appState.globalQuotaCache;
-      if (!qc.data || qc.stale || Date.now() - qc.fetchedAt > 8000) {
-        fetchOfficialQuotaSummary(true);
-      }
-    } else if (key === 'session' || key === 'token' || key === 'context') {
-      const cid = resolveAnchorCascadeId(btn);
-      const cache = cid ? appState.sessionCaches.get(cid) : null;
-      if (cid && (!cache || Date.now() - cache.lastFetchAt > 800)) {
-        triggerSync(cid, 20);
+    if (!opts.skipAutoFetch) {
+      if (key === 'quota') {
+        const qc = appState.globalQuotaCache;
+        if (!qc.data || qc.stale || Date.now() - qc.fetchedAt > 8000) {
+          fetchOfficialQuotaSummary(!!qc.stale);
+        }
+      } else if (key === 'session' || key === 'token' || key === 'context') {
+        const cid = resolveAnchorCascadeId(btn);
+        const cache = cid ? appState.sessionCaches.get(cid) : null;
+        if (cid && (!cache || Date.now() - cache.lastFetchAt > 800)) {
+          triggerSync(cid, 20);
+        }
       }
     }
     if (typeof btn._getPopoverHtml === 'function') {
@@ -603,7 +666,8 @@ function createPillButton(key) {
     e.stopPropagation();
     clearHoverIntentTimer();
     if (key === 'quota') {
-      openForBtn();
+      // 点击配额胶囊由下方显式触发单轮云端刷新，传入 skipAutoFetch 避免与 openForBtn 叠加触发 2 轮重复刷新
+      openForBtn({ skipAutoFetch: true });
       const timeSpan =
         popoverEl && popoverEl.style.display === 'block'
           ? popoverEl.querySelector('[data-hs-qpop-time]')
@@ -625,7 +689,7 @@ function createPillButton(key) {
     }
     const cid = resolveAnchorCascadeId(btn);
     if (cid) triggerSync(cid, 20);
-    openForBtn();
+    openForBtn({ skipAutoFetch: true });
   });
 
   return btn;
@@ -701,6 +765,7 @@ const onDocMouseLeave = () => {
 
 function disposePopoverState() {
   clearHoverIntentTimer();
+  clearPopoverAuxTimers();
   stopQuotaCountdownTicker();
   unbindPointerMoveIfNeeded();
   if (hideTimer) {
@@ -730,6 +795,7 @@ module.exports = {
   onWinPointerMove,
   onWinPointerUp,
   onDocPointerDown,
+  onDocKeyDown,
   onDocMouseLeave,
   disposePopoverState
 };

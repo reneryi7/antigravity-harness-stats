@@ -125,6 +125,11 @@ async function executeHealOnce(options = {}) {
     });
     patchedNow = Boolean(injectRes.asarModified || scriptOutdated);
     if (injectRes.version) injectedVersion = injectRes.version;
+    if (Array.isArray(injectRes.warnings) && injectRes.warnings.length > 0) {
+      for (const warnMsg of injectRes.warnings) {
+        deps.appendLog(`[注入告警] ${warnMsg} (v${injectedVersion || '未知'})`);
+      }
+    }
     if (injectRes.asarModified) {
       deps.appendLog(
         `[Patch-First] 已完成 app.asar 三通道扩展注入 (v${injectedVersion || '未知'}, size=${injectRes.asarSize})`

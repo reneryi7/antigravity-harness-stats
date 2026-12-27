@@ -10,49 +10,257 @@ function generateSharedVbsHelpers() {
   return `Sub WriteVbsLog(msg)
   On Error Resume Next
   Err.Clear
+  Dim lf, fileExists, sizeKnown, fileSize, inSt, existing, keepChars, nlPos, fullText, txtSt, binSt, bomProbe, readOk, savedOk, ts
+  existing = ""
+  fileExists = False
+  sizeKnown = False
+  fileSize = 0
+  readOk = False
+  savedOk = False
   If fso.FileExists(logFile) Then
-    Dim lf
+    fileExists = True
     Set lf = fso.GetFile(logFile)
     If Err.Number = 0 Then
-      If lf.Size > 262144 Then
-        fso.DeleteFile logFile, True
+      fileSize = CDbl(lf.Size)
+      sizeKnown = True
+    End If
+    Err.Clear
+    If sizeKnown And fileSize = 0 Then
+      readOk = True
+    Else
+      Set inSt = CreateObject("ADODB.Stream")
+      If Err.Number = 0 And Not (inSt Is Nothing) Then
+        inSt.Type = 2
+        inSt.Charset = "utf-8"
+        inSt.Open
+        inSt.LoadFromFile logFile
+        If Err.Number = 0 Then
+          existing = CStr("" & inSt.ReadText(-1))
+          If Err.Number = 0 Then
+            readOk = True
+            If Left(existing, 1) = ChrW(&HFEFF) Then
+              existing = Mid(existing, 2)
+            End If
+          End If
+        End If
+        inSt.Close
+        Set inSt = Nothing
+      End If
+      Err.Clear
+      If Not readOk Then
+        Set ts = fso.OpenTextFile(logFile, 1, False)
+        If Err.Number = 0 Then
+          If Not ts.AtEndOfStream Then
+            existing = CStr("" & ts.ReadAll())
+            If Err.Number = 0 Then
+              readOk = True
+              If Left(existing, 1) = ChrW(&HFEFF) Then
+                existing = Mid(existing, 2)
+              End If
+            End If
+          Else
+            readOk = True
+          End If
+          ts.Close
+        End If
+        Err.Clear
+      End If
+      If readOk And fileSize > 262144 And Len(existing) > 0 Then
+        keepChars = CLng((131072.0 / fileSize) * CDbl(Len(existing)))
+        If keepChars < 1024 Then keepChars = 1024
+        If keepChars > Len(existing) Then keepChars = Len(existing)
+        existing = Right(existing, keepChars)
+        nlPos = InStr(existing, vbLf)
+        If nlPos > 0 And nlPos < Len(existing) Then
+          existing = Mid(existing, nlPos + 1)
+        End If
+      End If
+      If readOk And Len(existing) > 0 Then
+        If Right(existing, 1) <> vbLf And Right(existing, 1) <> vbCr Then
+          existing = existing & vbCrLf
+        End If
       End If
     End If
   End If
-  Err.Clear
-  Dim ts
-  Set ts = fso.OpenTextFile(logFile, 8, True)
-  If Err.Number = 0 Then
-    ts.WriteLine "[" & Now() & "] [VBS] " & msg
-    ts.Close
+  If (Not fileExists) Or readOk Then
+    fullText = existing & "[" & Now() & "] [VBS] " & CStr("" & msg) & vbCrLf
+    Err.Clear
+    Set txtSt = CreateObject("ADODB.Stream")
+    If Err.Number = 0 And Not (txtSt Is Nothing) Then
+      txtSt.Type = 2
+      txtSt.Charset = "utf-8"
+      txtSt.Open
+      txtSt.WriteText fullText
+      txtSt.Position = 0
+      txtSt.Type = 1
+      If txtSt.Size >= 3 Then
+        bomProbe = txtSt.Read(3)
+        If AscB(MidB(bomProbe, 1, 1)) = 239 And AscB(MidB(bomProbe, 2, 1)) = 187 And AscB(MidB(bomProbe, 3, 1)) = 191 Then
+          ' Skip 3-byte UTF-8 BOM
+        Else
+          txtSt.Position = 0
+        End If
+      Else
+        txtSt.Position = 0
+      End If
+      Set binSt = CreateObject("ADODB.Stream")
+      If Err.Number = 0 And Not (binSt Is Nothing) Then
+        binSt.Type = 1
+        binSt.Open
+        txtSt.CopyTo binSt
+        binSt.SaveToFile logFile, 2
+        If Err.Number = 0 Then savedOk = True
+        binSt.Close
+        Set binSt = Nothing
+      End If
+      txtSt.Close
+      Set txtSt = Nothing
+    End If
+  End If
+  If Not savedOk Then
+    Err.Clear
+    Set ts = fso.OpenTextFile(logFile, 8, True)
+    If Err.Number = 0 Then
+      ts.WriteLine "[" & Now() & "] [VBS] " & CStr("" & msg)
+      ts.Close
+    End If
   End If
   Err.Clear
 End Sub
+
+Function TrimWhitespace(strVal)
+  On Error Resume Next
+  Err.Clear
+  Dim s, startPos, endPos, ch
+  s = CStr("" & strVal)
+  If Len(s) = 0 Then
+    TrimWhitespace = ""
+    Err.Clear
+    Exit Function
+  End If
+  startPos = 1
+  endPos = Len(s)
+  Do While startPos <= endPos
+    ch = Mid(s, startPos, 1)
+    If ch = " " Or ch = vbTab Or ch = vbCr Or ch = vbLf Then
+      startPos = startPos + 1
+    Else
+      Exit Do
+    End If
+  Loop
+  Do While endPos >= startPos
+    ch = Mid(s, endPos, 1)
+    If ch = " " Or ch = vbTab Or ch = vbCr Or ch = vbLf Then
+      endPos = endPos - 1
+    Else
+      Exit Do
+    End If
+  Loop
+  If startPos > endPos Then
+    TrimWhitespace = ""
+  Else
+    TrimWhitespace = Mid(s, startPos, endPos - startPos + 1)
+  End If
+  Err.Clear
+End Function
 
 Function ReadTextFile(filePath)
   On Error Resume Next
   Err.Clear
   ReadTextFile = ""
-  If fso.FileExists(filePath) Then
-    Dim ts
-    Set ts = fso.OpenTextFile(filePath, 1, False)
+  If filePath = "" Then Exit Function
+  If Not fso.FileExists(filePath) Then Exit Function
+  Dim st, content, ts
+  Set st = CreateObject("ADODB.Stream")
+  If Err.Number = 0 And Not (st Is Nothing) Then
+    st.Type = 2
+    st.Charset = "utf-8"
+    st.Open
+    st.LoadFromFile filePath
     If Err.Number = 0 Then
-      If Not ts.AtEndOfStream Then
-        ReadTextFile = Trim(ts.ReadAll())
+      content = CStr("" & st.ReadText(-1))
+      If Err.Number = 0 Then
+        If Left(content, 1) = ChrW(&HFEFF) Then
+          content = Mid(content, 2)
+        End If
+        ReadTextFile = TrimWhitespace(content)
+        st.Close
+        Set st = Nothing
+        Err.Clear
+        Exit Function
       End If
-      ts.Close
     End If
+    st.Close
+    Set st = Nothing
+  End If
+  Err.Clear
+  Set ts = fso.OpenTextFile(filePath, 1, False)
+  If Err.Number = 0 Then
+    If Not ts.AtEndOfStream Then
+      content = CStr("" & ts.ReadAll())
+      If Left(content, 1) = ChrW(&HFEFF) Then
+        content = Mid(content, 2)
+      End If
+      ReadTextFile = TrimWhitespace(content)
+    End If
+    ts.Close
   End If
   Err.Clear
 End Function
 
-Sub RefreshAgPaths()
+Sub WriteUtf8NoBomFile(filePath, textVal)
   On Error Resume Next
   Err.Clear
-  Dim customDir
-  customDir = ReadTextFile(agInstallDirFile)
-  If customDir <> "" And fso.FolderExists(customDir) Then
-    agDir = customDir
+  If filePath = "" Then Exit Sub
+  Dim txtSt, binSt, bomProbe, savedOk, ts
+  savedOk = False
+  Set txtSt = CreateObject("ADODB.Stream")
+  If Err.Number = 0 And Not (txtSt Is Nothing) Then
+    txtSt.Type = 2
+    txtSt.Charset = "utf-8"
+    txtSt.Open
+    txtSt.WriteText CStr("" & textVal)
+    txtSt.Position = 0
+    txtSt.Type = 1
+    If txtSt.Size >= 3 Then
+      bomProbe = txtSt.Read(3)
+      If AscB(MidB(bomProbe, 1, 1)) = 239 And AscB(MidB(bomProbe, 2, 1)) = 187 And AscB(MidB(bomProbe, 3, 1)) = 191 Then
+        ' Skip 3-byte UTF-8 BOM
+      Else
+        txtSt.Position = 0
+      End If
+    Else
+      txtSt.Position = 0
+    End If
+    Set binSt = CreateObject("ADODB.Stream")
+    If Err.Number = 0 And Not (binSt Is Nothing) Then
+      binSt.Type = 1
+      binSt.Open
+      txtSt.CopyTo binSt
+      binSt.SaveToFile filePath, 2
+      If Err.Number = 0 Then savedOk = True
+      binSt.Close
+      Set binSt = Nothing
+    End If
+    txtSt.Close
+    Set txtSt = Nothing
+  End If
+  If Not savedOk Then
+    Err.Clear
+    Set ts = fso.OpenTextFile(filePath, 2, True)
+    If Err.Number = 0 Then
+      ts.Write CStr("" & textVal)
+      ts.Close
+    End If
+  End If
+  Err.Clear
+End Sub
+
+Sub ApplyAgDir(targetDir)
+  On Error Resume Next
+  Err.Clear
+  If targetDir <> "" Then
+    agDir = targetDir
   Else
     agDir = defaultAgDir
   End If
@@ -62,6 +270,19 @@ Sub RefreshAgPaths()
   lsExeV2 = fso.BuildPath(agDir, "resources\\bin\\language_server.exe")
   lsExeV1 = fso.BuildPath(agDir, "resources\\app\\extensions\\antigravity\\bin\\language_server_windows_x64.exe")
   uninstExe = fso.BuildPath(agDir, "Uninstall Antigravity.exe")
+  Err.Clear
+End Sub
+
+Sub RefreshAgPaths()
+  On Error Resume Next
+  Err.Clear
+  Dim customDir
+  customDir = ReadTextFile(agInstallDirFile)
+  If customDir <> "" And fso.FolderExists(customDir) Then
+    Call ApplyAgDir(customDir)
+  Else
+    Call ApplyAgDir(defaultAgDir)
+  End If
   Err.Clear
 End Sub
 
@@ -311,7 +532,7 @@ Function CleanupOrphanedSidecarsIfMainExited()
           Set orphanObjs(orphanCount) = p
           orphanCount = orphanCount + 1
         End If
-      ElseIf InStr(cmdLower, "auto_heal_daemon.js") = 0 And InStr(cmdLower, "auto-heal-daemon.js") = 0 And InStr(cmdLower, "install_patch.js") = 0 And InStr(cmdLower, "uninstall_patch.js") = 0 And InStr(cmdLower, "doctor.js") = 0 And InStr(cmdLower, "install.js") = 0 And InStr(cmdLower, "uninstall.js") = 0 Then
+      ElseIf InStr(cmdLower, "auto_heal_daemon.js") = 0 And InStr(cmdLower, "auto-heal-daemon.js") = 0 And InStr(cmdLower, "install_patch.js") = 0 And InStr(cmdLower, "uninstall_patch.js") = 0 And InStr(cmdLower, "doctor.js") = 0 And InStr(cmdLower, "install.js") = 0 And InStr(cmdLower, "uninstall.js") = 0 And InStr(cmdLower, "src\\cli.js") = 0 And InStr(cmdLower, "src/cli.js") = 0 Then
         hasMainOrLs = True
         Exit For
       End If
@@ -391,7 +612,7 @@ End Sub
 Sub RepairJunctionIfNeeded()
   On Error Resume Next
   Err.Clear
-  Dim tDir, retry, partialShell
+  Dim tDir, retry, partialShell, roboRc, roboErr
   tDir = ReadTextFile(junctionFile)
   If tDir = "" Then Exit Sub
   If LCase(tDir) = LCase(defaultAgDir) Then Exit Sub
@@ -435,7 +656,23 @@ Sub RepairJunctionIfNeeded()
   For retry = 1 To 15
     If IsJunction(defaultAgDir) Then Exit For
     If fso.FolderExists(defaultAgDir) Then
-      shell.Run "robocopy.exe """ & defaultAgDir & """ """ & tDir & """ /E /MOVE /XF app.asar.old app.asar.old.* app.asar.tmp.* *.evictprobe* *.testmove /R:2 /W:1 /MT:8 /NFL /NDL /NJH /NJS", 0, True
+      roboRc = -1
+      Err.Clear
+      roboRc = shell.Run("robocopy.exe """ & defaultAgDir & """ """ & tDir & """ /E /XF app.asar.old app.asar.old.* app.asar.tmp.* *.evictprobe* *.testmove /R:2 /W:1 /MT:8 /NFL /NDL /NJH /NJS", 0, True)
+      roboErr = Err.Number
+      Err.Clear
+      If roboErr <> 0 Or IsEmpty(roboRc) Or Not IsNumeric(roboRc) Then
+        Call WriteVbsLog("Aborted Junction restore: robocopy invocation error (Err=" & CStr(roboErr) & "). Source directory preserved.")
+        Exit For
+      End If
+      If CLng(roboRc) < 0 Or CLng(roboRc) >= 8 Then
+        Call WriteVbsLog("Aborted Junction restore: robocopy failed with exit code " & CStr(roboRc) & ". Source directory preserved.")
+        Exit For
+      End If
+      If Not IsTargetInstallComplete(tDir) Then
+        Call WriteVbsLog("Aborted Junction restore: target directory incomplete after robocopy (rc=" & CStr(roboRc) & "). Source directory preserved.")
+        Exit For
+      End If
       Call RemoveDirWithRenameFallback(defaultAgDir)
     End If
     If Not fso.FolderExists(defaultAgDir) Then
@@ -515,7 +752,7 @@ Call RefreshAgPaths()
 Sub ExecuteUpdateTransaction()
   On Error Resume Next
   Err.Clear
-  Dim rawTask, lines, lineCount, installerExe, shouldRelaunch, extraArgs, waitTick, instCmd, instExitCode, cleanEnv
+  Dim rawTask, lines, lineCount, installerExe, shouldRelaunch, extraArgs, customInstallDir, waitTick, instCmd, instExitCode, cleanEnv
 
   rawTask = ReadTextFile(taskFile)
   If rawTask = "" Then Exit Sub
@@ -528,12 +765,22 @@ Sub ExecuteUpdateTransaction()
   installerExe = ""
   shouldRelaunch = "1"
   extraArgs = ""
+  customInstallDir = ""
 
-  If lineCount >= 0 Then installerExe = Trim(lines(0))
+  If lineCount >= 0 Then installerExe = TrimWhitespace(lines(0))
   If lineCount >= 1 Then
-    If Trim(lines(1)) = "0" Then shouldRelaunch = "0"
+    If TrimWhitespace(lines(1)) = "0" Then shouldRelaunch = "0"
   End If
-  If lineCount >= 2 Then extraArgs = Trim(lines(2))
+  If lineCount >= 2 Then extraArgs = TrimWhitespace(lines(2))
+  If lineCount >= 5 Then customInstallDir = TrimWhitespace(lines(5))
+  If Len(customInstallDir) >= 2 Then
+    If Left(customInstallDir, 1) = """" And Right(customInstallDir, 1) = """" Then
+      customInstallDir = Mid(customInstallDir, 2, Len(customInstallDir) - 2)
+    End If
+  End If
+  If customInstallDir <> "" And fso.FolderExists(customInstallDir) Then
+    Call ApplyAgDir(customInstallDir)
+  End If
 
   For waitTick = 1 To 80
     If Not IsAppRunning() Then Exit For
@@ -564,10 +811,17 @@ Sub ExecuteUpdateTransaction()
         If extraArgs <> "" Then
           instCmd = instCmd & " " & extraArgs
         End If
+        If customInstallDir <> "" Then
+          ' NSIS requires /D=<dir> to be the very last argument with NO quotes even if path has spaces
+          instCmd = instCmd & " /D=" & customInstallDir
+        End If
         Call WriteVbsLog("[UpdateRunner] Running silent update: " & instCmd)
         instExitCode = shell.Run(instCmd, 0, True)
         Call WriteVbsLog("[UpdateRunner] Silent update finished with code: " & CStr(instExitCode))
         Call RefreshAgPaths()
+        If customInstallDir <> "" And fso.FolderExists(customInstallDir) Then
+          Call ApplyAgDir(customInstallDir)
+        End If
         For waitTick = 1 To 120
           If Not IsFileLocked(installerExe) Then
             If Not IsFileLocked(uninstExe) Then Exit For
@@ -584,14 +838,20 @@ Sub ExecuteUpdateTransaction()
   End If
   Call RepairJunctionIfNeeded()
   Call RefreshAgPaths()
+  Set cleanEnv = shell.Environment("Process")
+  If customInstallDir <> "" And fso.FolderExists(customInstallDir) Then
+    Call ApplyAgDir(customInstallDir)
+    Call WriteUtf8NoBomFile(agInstallDirFile, customInstallDir)
+    cleanEnv("ANTIGRAVITY_INSTALL_DIR") = customInstallDir
+  End If
   Call RunNodeHealOnce("--offline-update")
 
   If fso.FileExists(taskFile) Then fso.DeleteFile taskFile, True
   Err.Clear
 
-  Set cleanEnv = shell.Environment("Process")
   cleanEnv.Remove "ELECTRON_RUN_AS_NODE"
   cleanEnv.Remove "ANTIGRAVITY_PATCH_NO_PAUSE"
+  cleanEnv.Remove "ANTIGRAVITY_INSTALL_DIR"
   Err.Clear
 
   If shouldRelaunch = "1" Then

@@ -11,6 +11,7 @@ const {
   DAEMON_LOCK_FILE,
   NODE_WATCHER_PID_FILE,
   NODE_WATCHER_JS_PATH,
+  NODE_WATCHER_LAUNCHER_PS1_PATH,
   AUTO_HEAL_VBS_PATH,
   UPDATE_RUNNER_VBS_PATH,
   REG_RUN_KEY,
@@ -145,6 +146,116 @@ function resolveNodeExeForWatcher() {
   return null;
 }
 
+/**
+ * 生成 Win11 24H2+ 无 VBScript 环境下的隐藏窗口启动包装脚本 (launch_node_watcher.ps1)：
+ *   - 优先校验 node_watcher.pid 存活并秒级退让，避免重复拉起；
+ *   - 优先使用独立 node.exe，无 Node.js 时自动回退到 Antigravity.exe (ELECTRON_RUN_AS_NODE=1)；
+ *   - 配合 conhost.exe --headless 与 Start-Process -WindowStyle Hidden 实现 100% 无黑框静默守护。
+ */
+function generateNodeWatcherLauncherPs1() {
+  return [
+    '# Antigravity Harness Stats - Headless Node Watcher Launcher (No-VBS Fallback)',
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    "$hsDir = Split-Path -Parent $MyInvocation.MyCommand.Path",
+    "$watcherJs = Join-Path $hsDir 'daemon\\node-watcher.js'",
+    "if (-not (Test-Path -LiteralPath $watcherJs)) { exit 0 }",
+    "$pidFile = Join-Path $hsDir 'node_watcher.pid'",
+    "if (Test-Path -LiteralPath $pidFile) {",
+    "  $firstLine = (Get-Content -LiteralPath $pidFile -TotalCount 1 -ErrorAction SilentlyContinue) -as [string]",
+    "  $existingPid = 0",
+    "  if ($firstLine -and [int]::TryParse($firstLine.Trim(), [ref]$existingPid) -and $existingPid -gt 0) {",
+    "    if (Get-Process -Id $existingPid -ErrorAction SilentlyContinue) { exit 0 }",
+    "  }",
+    "}",
+    "$hostExe = $null",
+    "$useElectronAsNode = $false",
+    "$nodeCands = @(",
+    "  (Join-Path $env:ProgramFiles 'nodejs\\node.exe'),",
+    "  (Join-Path $env:LOCALAPPDATA 'Programs\\nodejs\\node.exe')",
+    ")",
+    "foreach ($c in $nodeCands) {",
+    "  if ($c -and (Test-Path -LiteralPath $c)) { $hostExe = $c; break }",
+    "}",
+    "if (-not $hostExe) {",
+    "  $cmd = Get-Command node.exe -ErrorAction SilentlyContinue",
+    "  if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) { $hostExe = $cmd.Source }",
+    "}",
+    "if (-not $hostExe) {",
+    "  $agCands = New-Object System.Collections.Generic.List[string]",
+    "  $dirFile = Join-Path $hsDir 'ag_install_dir.txt'",
+    "  if (Test-Path -LiteralPath $dirFile) {",
+    "    $savedDir = (Get-Content -LiteralPath $dirFile -Raw -ErrorAction SilentlyContinue)",
+    "    if ($savedDir) { $agCands.Add((Join-Path $savedDir.Trim() 'Antigravity.exe')) }",
+    "  }",
+    "  $agCands.Add((Join-Path $env:LOCALAPPDATA 'Programs\\Antigravity\\Antigravity.exe'))",
+    "  $agCands.Add((Join-Path $env:ProgramFiles 'Antigravity\\Antigravity.exe'))",
+    "  foreach ($c in $agCands) {",
+    "    if ($c -and (Test-Path -LiteralPath $c)) { $hostExe = $c; $useElectronAsNode = $true; break }",
+    "  }",
+    "}",
+    "if (-not $hostExe) { exit 1 }",
+    "if ($useElectronAsNode) {",
+    "  $env:ELECTRON_RUN_AS_NODE = '1'",
+    "} else {",
+    "  Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue",
+    "}",
+    "$quotedWatcher = '\"' + ($watcherJs -replace '\"', '\\\"') + '\"'",
+    "Start-Process -FilePath $hostExe -ArgumentList $quotedWatcher -WorkingDirectory $hsDir -WindowStyle Hidden",
+    "exit 0"
+  ].join('\r\n') + '\r\n';
+}
+
+/** 构造 Win11 无黑框隐藏窗口计划任务/自启包装命令（基于原生 conhost.exe --headless） */
+function buildHiddenNodeWatcherTaskSpec(ps1Path = NODE_WATCHER_LAUNCHER_PS1_PATH) {
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+  const conhostFull = path.join(sysRoot, 'System32', 'conhost.exe');
+  const execute = ofs.existsSync(conhostFull) ? conhostFull : 'conhost.exe';
+  const argumentsStr = `--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "${ps1Path}"`;
+  const compactCommandLine = `conhost.exe --headless powershell -NoP -NonI -EP Bypass -W Hidden -File "${ps1Path}"`;
+  return {
+    execute,
+    arguments: argumentsStr,
+    commandLine: compactCommandLine
+  };
+}
+
+function registerNoVbsHiddenScheduledTask(ps1Path = NODE_WATCHER_LAUNCHER_PS1_PATH, options = {}) {
+  const spawnSyncFn = options.spawnSync || spawnSync;
+  const execSyncFn = options.execSync || execSync;
+  const taskName = options.taskName || TASK_AND_REG_NAME;
+  const spec = buildHiddenNodeWatcherTaskSpec(ps1Path);
+
+  try {
+    const escTask = taskName.replace(/'/g, "''");
+    const escExe = spec.execute.replace(/'/g, "''");
+    const escArgs = spec.arguments.replace(/'/g, "''");
+    const psCmd = [
+      `$action = New-ScheduledTaskAction -Execute '${escExe}' -Argument '${escArgs}'`,
+      `$t1 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 10)`,
+      `$t2 = New-ScheduledTaskTrigger -AtLogOn`,
+      `$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew`,
+      `Register-ScheduledTask -TaskName '${escTask}' -Action $action -Trigger @($t1, $t2) -Settings $settings -Force | Out-Null`
+    ].join('; ');
+    const res = spawnSyncFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psCmd],
+      { stdio: 'ignore', windowsHide: true, timeout: 8000 }
+    );
+    if (res && res.status === 0) return true;
+  } catch {}
+
+  try {
+    const trEscaped = spec.commandLine.replace(/"/g, '\\"');
+    execSyncFn(
+      `schtasks /Create /TN "${taskName}" /TR "${trEscaped}" /SC MINUTE /MO 10 /F`,
+      { stdio: 'ignore', windowsHide: true }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function startNodeWatcherFallback() {
   if (process.platform !== 'win32' || !ofs.existsSync(NODE_WATCHER_JS_PATH)) return false;
   if (isNodeWatcherRunning()) return true;
@@ -270,45 +381,56 @@ function installAutoHealService(workspaceRoot = path.resolve(__dirname, '..', '.
     }
 
     // Win11 24H2+ 无 VBScript 自动降级为原生 Node 后台自愈守护器 (node-watcher.js)
+    // 使用 conhost.exe --headless + launch_node_watcher.ps1 隐藏包装，零黑框闪屏且兼容 Antigravity.exe (ELECTRON_RUN_AS_NODE=1)
     stopRunningDaemon(false);
     const nodeExe = resolveNodeExeForWatcher();
+    const agExe = core.getAgPaths().agExePath;
+    const hasAnyHost = Boolean(nodeExe || (agExe && ofs.existsSync(agExe)));
     let taskOk = false;
-    if (nodeExe && ofs.existsSync(NODE_WATCHER_JS_PATH)) {
+    let regOk = false;
+
+    if (hasAnyHost && ofs.existsSync(NODE_WATCHER_JS_PATH)) {
       try {
-        execSync(
-          `schtasks /Create /TN "${TASK_AND_REG_NAME}" /TR "\\"${nodeExe}\\" \\"${NODE_WATCHER_JS_PATH}\\"" /SC MINUTE /MO 10 /F`,
-          { stdio: 'ignore', windowsHide: true }
-        );
-        spawnSync(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-WindowStyle',
-            'Hidden',
-            '-Command',
-            `Set-ScheduledTask -TaskName '${TASK_AND_REG_NAME}' -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew) | Out-Null`
-          ],
-          { stdio: 'ignore', windowsHide: true, timeout: 5000 }
-        );
-        taskOk = true;
+        ofs.writeFileSync(NODE_WATCHER_LAUNCHER_PS1_PATH, generateNodeWatcherLauncherPs1(), 'utf8');
+        taskOk = registerNoVbsHiddenScheduledTask(NODE_WATCHER_LAUNCHER_PS1_PATH);
+        const taskSpec = buildHiddenNodeWatcherTaskSpec(NODE_WATCHER_LAUNCHER_PS1_PATH);
+        try {
+          const r1 = spawnSync(
+            'reg.exe',
+            ['add', REG_RUN_KEY, '/v', TASK_AND_REG_NAME, '/t', 'REG_SZ', '/d', taskSpec.commandLine, '/f'],
+            { stdio: 'ignore', windowsHide: true, timeout: 5000 }
+          );
+          const r2 = spawnSync(
+            'reg.exe',
+            ['add', REG_APPROVED_KEY, '/v', TASK_AND_REG_NAME, '/t', 'REG_BINARY', '/d', '020000000000000000000000', '/f'],
+            { stdio: 'ignore', windowsHide: true, timeout: 5000 }
+          );
+          regOk = Boolean(r1 && r1.status === 0 && r2 && r2.status === 0);
+        } catch {}
       } catch {}
     }
+
     const running = startNodeWatcherFallback();
     appendLog(
-      `检测到系统未启用 VBScript 引擎，已自动切换至原生 Node 后台自愈守护 (running=${running}, schtasks=${taskOk})`
+      `检测到系统未启用 VBScript 引擎，已自动切换至无黑框原生 Node 后台自愈守护 (running=${running}, schtasks=${taskOk}, reg=${regOk}, host=${nodeExe ? 'node' : 'electron-as-node'})`
     );
     return {
-      installed: running || taskOk,
+      installed: running || taskOk || regOk,
       running,
       mode: 'node-watcher',
+      regOk,
       taskOk,
-      degraded: !(running || taskOk),
-      reason: running || taskOk ? 'node_watcher_fallback' : 'wscript_unavailable'
+      degraded: !(running || taskOk || regOk),
+      reason: running || taskOk || regOk ? 'node_watcher_fallback' : 'wscript_unavailable'
     };
   }
 
   stopRunningDaemon(false);
+  try {
+    if (ofs.existsSync(NODE_WATCHER_LAUNCHER_PS1_PATH)) {
+      ofs.unlinkSync(NODE_WATCHER_LAUNCHER_PS1_PATH);
+    }
+  } catch {}
   try {
     ofs.writeFileSync(UPDATE_RUNNER_VBS_PATH, generateUpdateRunnerVbs(), 'ascii');
     ofs.writeFileSync(AUTO_HEAL_VBS_PATH, generateAutoHealVbs(), 'ascii');
@@ -411,6 +533,9 @@ module.exports = {
   getActiveDaemonMode,
   isDaemonRunning,
   stopRunningDaemon,
+  generateNodeWatcherLauncherPs1,
+  buildHiddenNodeWatcherTaskSpec,
+  registerNoVbsHiddenScheduledTask,
   startDaemonProcess,
   startNodeWatcherFallback,
   installAutoHealService,

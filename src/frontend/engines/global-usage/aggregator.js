@@ -9,6 +9,8 @@ const {
   resolveNearestStepTimestamp
 } = require('./indexer');
 
+const UNATTRIBUTED_ACCOUNT_ID = '__unattributed__';
+
 function clampPercent(val) {
   const n = Number(val);
   if (!Number.isFinite(n)) return 0;
@@ -68,9 +70,9 @@ function buildLiveOverrideEntry(cid, liveCache, persisted) {
   };
 }
 
-function getLiveVisibleConvOverrides() {
+function getLiveVisibleConvOverrides(existingIndexCache = null) {
   const overrides = new Map();
-  const indexCache = loadGlobalIndexCache();
+  const indexCache = existingIndexCache || loadGlobalIndexCache();
 
   const candidateIds = new Set(appState.visibleCascadeIds);
   if (appState.activeCascadeId) candidateIds.add(appState.activeCascadeId);
@@ -115,10 +117,14 @@ function getLiveActiveConvOverride() {
  * 聚合指定起止毫秒时间戳区间内的全量统计指标（15 分钟半开区间边界、支持账号与工作区过滤及上期环比）
  */
 function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {}) {
-  const cache = loadGlobalIndexCache();
-  const liveOverrides = getLiveVisibleConvOverrides();
+  const cache = filterOpts?._indexCache || loadGlobalIndexCache();
+  const liveOverrides =
+    filterOpts?._liveOverrides instanceof Map
+      ? filterOpts._liveOverrides
+      : getLiveVisibleConvOverrides(cache);
   const accountFilterId = filterOpts?.accountFilterId || '';
   const accountActiveSinceMs = Number(filterOpts?.accountActiveSinceMs || 0);
+  const strictAccountAttribution = Boolean(filterOpts?.strictAccountAttribution);
   const workspaceFilter = filterOpts?.workspaceFilter || '';
   const convAccountMap = filterOpts?.convAccountMap || null;
 
@@ -141,6 +147,8 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
   const hourMap = new Map();
   const workspaceMap = new Map();
   const accountInRangeMap = new Map();
+  let unattributedConvCount = 0;
+  let unattributedTokens = 0;
   const convStatsList = [];
   const activeConvSet = new Set();
 
@@ -169,6 +177,7 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
     let convCacheRead = 0;
     let convCacheCreate = 0;
     let convOut = 0;
+    let convThinkingOut = 0;
     let convCalls = 0;
     let convFailed = 0;
     const matchedBuckets = [];
@@ -184,6 +193,7 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
       convCacheRead += b[6] || 0;
       convCacheCreate += b[7] || 0;
       convOut += b[8] || 0;
+      convThinkingOut += b[9] || 0;
       convCalls += b[4] || 0;
       convFailed += b[16] || 0;
     }
@@ -192,14 +202,26 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
     const convTotalTok = convIn + convCacheRead + convCacheCreate + convOut;
     if (convTotalTok <= 0 && convCalls <= 0 && convFailed <= 0) continue;
 
-    // 统计时段内出现过的账号（在应用账号过滤前）
+    // 统计时段内出现过的账号及未归因会话（在应用账号过滤前）
     if (convAcct && convTotalTok > 0) {
       accountInRangeMap.set(convAcct, (accountInRangeMap.get(convAcct) || 0) + convTotalTok);
+    } else if (!convAcct && convTotalTok > 0) {
+      unattributedConvCount += 1;
+      unattributedTokens += convTotalTok;
     }
 
     if (accountFilterId) {
-      if (convAcct && convAcct !== accountFilterId) continue;
-      if (!convAcct && accountActiveSinceMs > 0 && (conv.m || 0) < accountActiveSinceMs) continue;
+      if (accountFilterId === UNATTRIBUTED_ACCOUNT_ID) {
+        // 显式查看「未归因历史/后台会话」分组：仅保留无账号归属的会话
+        if (convAcct) continue;
+      } else {
+        if (convAcct && convAcct !== accountFilterId) continue;
+        if (!convAcct) {
+          // 严格归因模式或未提供账号生效时间窗时，严禁让未归因历史/后台会话污染指定账号视图
+          if (strictAccountAttribution || accountActiveSinceMs <= 0) continue;
+          if ((conv.m || 0) < accountActiveSinceMs) continue;
+        }
+      }
     }
 
     // 工作区排行在应用账号过滤后、工作区下钻过滤前汇总，方便在看板中直接切换工作区
@@ -344,17 +366,27 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
           hourEpoch,
           totalTokens: 0,
           totalInputTokens: 0,
+          uncachedInputTokens: 0,
           cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          thinkingOutputTokens: 0,
           activeTokens: 0,
-          calls: 0
+          calls: 0,
+          convIds: new Set()
         };
         hourMap.set(hourEpoch, hEntry);
       }
       hEntry.totalTokens += bucketTokens;
       hEntry.totalInputTokens += bucketIn;
+      hEntry.uncachedInputTokens += inTok;
       hEntry.cacheReadTokens += cacheReadTok;
+      hEntry.cacheCreationTokens += cacheCreateTok;
+      hEntry.outputTokens += outTok;
+      hEntry.thinkingOutputTokens += thinkTok;
       hEntry.activeTokens += inTok + cacheCreateTok + outTok;
       hEntry.calls += calls;
+      hEntry.convIds.add(cid);
     }
 
     if (convTotalTok <= 0 && convCalls <= 0) continue;
@@ -375,10 +407,16 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
       id: cid,
       title: conv.t || `会话 ${cid.slice(0, 8)}`,
       workspaceName: wsName,
+      accountId: convAcct || '',
       isSubagent: !!conv.sub,
       calls: convCalls,
+      failedCalls: convFailed,
       totalTokens: convTotalTok,
+      uncachedInputTokens: convIn,
+      cacheReadTokens: convCacheRead,
+      cacheCreationTokens: convCacheCreate,
       outputTokens: convOut,
+      thinkingOutputTokens: convThinkingOut,
       cacheHitRate: convTotalIn > 0 ? clampPercent((convCacheRead / convTotalIn) * 100) : 0,
       modTimeMs: conv.m || 0
     });
@@ -444,11 +482,21 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
     const dIn = found
       ? found.uncachedInputTokens + found.cacheReadTokens + found.cacheCreationTokens
       : 0;
+    const dayStartMs = cursor.getTime();
+    const nextDay = new Date(cursor);
+    nextDay.setDate(nextDay.getDate() + 1);
+    const dayEndMs = nextDay.getTime();
+    const clippedStartMs = Math.max(rangeStartMs, dayStartMs);
+    const clippedEndMs = Math.max(clippedStartMs, Math.min(rangeEndMs, dayEndMs));
     dailySeries.push({
       dayKey,
       dateObj: new Date(cursor),
+      startMs: clippedStartMs,
+      endMs: clippedEndMs,
       totalTokens: found ? found.totalTokens : 0,
+      uncachedInputTokens: found ? found.uncachedInputTokens : 0,
       cacheReadTokens: found ? found.cacheReadTokens : 0,
+      cacheCreationTokens: found ? found.cacheCreationTokens : 0,
       outputTokens: found ? found.outputTokens : 0,
       thinkingOutputTokens: found ? found.thinkingOutputTokens : 0,
       activeTokens: found
@@ -470,14 +518,25 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
     const h = hourMap.get(he);
     const d = new Date(he * 3600000);
     const hIn = h ? h.totalInputTokens : 0;
+    const hourStartMs = he * 3600000;
+    const hourEndMs = (he + 1) * 3600000;
+    const clippedStartMs = Math.max(rangeStartMs, hourStartMs);
+    const clippedEndMs = Math.max(clippedStartMs, Math.min(rangeEndMs, hourEndMs));
     hourlySeries.push({
       hourEpoch: he,
+      startMs: clippedStartMs,
+      endMs: clippedEndMs,
       label: `${String(d.getHours()).padStart(2, '0')}:00`,
       fullLabel: `${formatDateYmd(d.getTime())} ${String(d.getHours()).padStart(2, '0')}:00`,
       totalTokens: h ? h.totalTokens : 0,
+      uncachedInputTokens: h ? h.uncachedInputTokens : 0,
       cacheReadTokens: h ? h.cacheReadTokens : 0,
+      cacheCreationTokens: h ? h.cacheCreationTokens : 0,
+      outputTokens: h ? h.outputTokens : 0,
+      thinkingOutputTokens: h ? h.thinkingOutputTokens : 0,
       activeTokens: h ? h.activeTokens : 0,
       calls: h ? h.calls : 0,
+      sessionsCount: h ? h.convIds.size : 0,
       cacheHitRate: hIn > 0 && h ? clampPercent((h.cacheReadTokens / hIn) * 100) : 0
     });
   }
@@ -491,7 +550,8 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
       sharePercent: allWsTotalTok > 0 ? clampPercent((w.totalTokens / allWsTotalTok) * 100) : 0,
       cacheHitRate: w.totalInputTokens > 0 ? clampPercent((w.cacheReadTokens / w.totalInputTokens) * 100) : 0
     }));
-  const topConversations = convStatsList.sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 8);
+  const conversations = convStatsList.sort((a, b) => b.totalTokens - a.totalTokens);
+  const topConversations = conversations.slice(0, 8);
   const availableAccountIds = [...accountInRangeMap.entries()]
     .sort((a, b) => b[1] - a[1])
     .map(([id]) => id);
@@ -501,10 +561,16 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
   if (filterOpts?.includePreviousPeriod && spanMs > 0) {
     const prev = aggregateGlobalStatsForRange(rangeStartMs - spanMs, rangeStartMs, {
       ...filterOpts,
-      includePreviousPeriod: false
+      includePreviousPeriod: false,
+      _liveOverrides: liveOverrides,
+      _indexCache: cache
     });
     previousPeriod = {
       totalTokens: prev.totalTokens,
+      uncachedInputTokens: prev.uncachedInputTokens,
+      cacheReadTokens: prev.cacheReadTokens,
+      cacheCreationTokens: prev.cacheCreationTokens,
+      outputTokens: prev.outputTokens,
       totalCalls: prev.totalCalls,
       cacheHitRate: prev.cacheHitRate,
       avgTtftSec: prev.avgTtftSec,
@@ -548,13 +614,17 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
       subCalls
     },
     topWorkspaces,
+    conversations,
     topConversations,
     availableAccountIds,
+    unattributedConvCount,
+    unattributedTokens,
     previousPeriod
   };
 }
 
 module.exports = {
+  UNATTRIBUTED_ACCOUNT_ID,
   getLiveActiveConvOverride,
   getLiveVisibleConvOverrides,
   aggregateGlobalStatsForRange

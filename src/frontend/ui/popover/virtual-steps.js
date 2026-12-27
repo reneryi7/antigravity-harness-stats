@@ -112,6 +112,7 @@ function mountOrUpdateSessionStepList(listEl, reqSteps = [], scrollToBottom = fa
         if (scrollRaf) return;
         scrollRaf = requestAnimationFrame(() => {
           scrollRaf = null;
+          if (!listEl.isConnected) return;
           updateVirtualStepListSlice(listEl, false);
         });
       },

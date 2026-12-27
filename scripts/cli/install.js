@@ -15,11 +15,20 @@ const NO_DAEMON = process.argv.includes('--no-daemon');
 const DRY_CHECK = process.argv.includes('--dry-check');
 const NO_TOAST = process.argv.includes('--no-toast');
 
-function parsePolicyArg() {
-  const arg = process.argv.find((a) => a.startsWith('--relaunch-policy='));
-  if (!arg) return null;
-  const val = arg.slice('--relaunch-policy='.length).trim().toLowerCase();
-  return ['auto', 'notify', 'off'].includes(val) ? val : null;
+function parsePolicyArg(argv = process.argv) {
+  const list = Array.isArray(argv) ? argv : [];
+  for (let i = 0; i < list.length; i++) {
+    const a = String(list[i] || '');
+    if (a.startsWith('--relaunch-policy=')) {
+      const val = a.slice('--relaunch-policy='.length).trim().toLowerCase();
+      if (['auto', 'notify', 'off'].includes(val)) return val;
+    } else if (a === '--relaunch-policy' && i + 1 < list.length) {
+      // 兼容 cmd.exe 将未加引号的 --relaunch-policy=notify 按 '=' 拆分为 ['--relaunch-policy', 'notify']
+      const val = String(list[i + 1] || '').trim().toLowerCase();
+      if (['auto', 'notify', 'off'].includes(val)) return val;
+    }
+  }
+  return null;
 }
 
 const WORKSPACE_ROOT = path.resolve(__dirname, '..', '..');
@@ -93,6 +102,18 @@ async function main() {
     process.exit(1);
   }
 
+  // Electron Fuses 与 macOS 代码签名兼容性预检告警
+  const fuseInfo = core.inspectElectronFuses(agPaths);
+  if (fuseInfo.found && Array.isArray(fuseInfo.warnings) && fuseInfo.warnings.length > 0) {
+    for (const w of fuseInfo.warnings) {
+      console.warn(`      ⚠ [Electron Fuses 告警] ${w}`);
+    }
+  }
+  const macSignInfo = core.inspectMacCodeSigningStatus(agPaths);
+  if (macSignInfo.applicable && macSignInfo.warning) {
+    console.warn(`      ⚠ [macOS 代码签名告警] ${macSignInfo.warning}`);
+  }
+
   // [3/5] Patch-First 本地中文汉化补丁 (v3/v4) 无损协同检测 + 三通道 ASAR 原子引导注入
   const zhRes = core.healChinesePatchIfInstalled(agPaths);
   const injectRes = core.injectHarnessIntoAsar(extSourceCode, agPaths, {
@@ -109,6 +130,11 @@ async function main() {
   console.log(
     `[3/5] ${asarModeDesc} [Antigravity v${injectRes.version || '未知'}]${zhNote}`
   );
+  if (Array.isArray(injectRes.warnings) && injectRes.warnings.length > 0) {
+    for (const w of injectRes.warnings) {
+      console.warn(`      ⚠ [注入告警] ${w}`);
+    }
+  }
 
   // 后置校验/恢复系统已有目录联接（不阻塞核心补丁）
   const juncRes = core.ensureProgramDirectoryJunction({ allowLiveEvict: true });
@@ -197,7 +223,22 @@ async function main() {
   console.log('================================================================');
 }
 
-main().catch((err) => {
-  console.error('\n[安装失败]:', err?.message || err);
-  process.exit(1);
-});
+const isInstallCliEntry =
+  require.main === module ||
+  Boolean(
+    require.main &&
+      require.main.filename &&
+      path.resolve(require.main.filename) === path.resolve(__dirname, '..', 'install.js')
+  );
+
+if (isInstallCliEntry) {
+  main().catch((err) => {
+    console.error('\n[安装失败]:', err?.message || err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  parsePolicyArg,
+  main
+};

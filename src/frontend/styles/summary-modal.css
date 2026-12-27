@@ -9,6 +9,8 @@
   align-items: center;
   justify-content: center;
   padding: 18px;
+  overflow: hidden;
+  overscroll-behavior: contain;
   background: rgba(6, 9, 15, 0.56);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -28,6 +30,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  overscroll-behavior: contain;
   border-radius: 14px;
   background: color-mix(in srgb, var(--background, #0D1117) 96%, var(--foreground, #ffffff) 4%);
   border: 1px solid color-mix(in srgb, var(--foreground, #8b949e) 14%, transparent);
@@ -272,11 +275,21 @@
   color: var(--foreground, #e6edf3);
   font-size: 12px;
   font-family: inherit;
-  outline: none;
 }
 
-.agy-hs-dt-input:focus {
-  border-color: rgba(192, 47, 233, 0.65);
+.agy-hs-dt-input:focus-visible {
+  border-color: rgba(192, 47, 233, 0.72);
+  outline: 2px solid var(--agy-hs-focus-ring, #60a5fa);
+  outline-offset: 1px;
+}
+
+#agy-hs-summary-modal:focus-visible,
+.agy-hs-seg-btn:focus-visible,
+.agy-hs-m-icon-btn:focus-visible,
+.agy-hs-chip-btn:focus-visible,
+.agy-hs-apply-btn:focus-visible {
+  outline: 2px solid var(--agy-hs-focus-ring, #60a5fa);
+  outline-offset: 2px;
 }
 
 .agy-hs-custom-presets {
@@ -462,4 +475,14 @@
 .agy-hs-kpi-mini-item strong {
   color: var(--foreground, #e6edf3);
   font-weight: 500;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #agy-hs-summary-backdrop,
+  #agy-hs-summary-modal,
+  .agy-hs-seg-btn,
+  .agy-hs-m-icon-btn,
+  .agy-hs-kpi-card {
+    transition: none !important;
+  }
 }

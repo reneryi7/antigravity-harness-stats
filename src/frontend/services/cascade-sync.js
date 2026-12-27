@@ -77,8 +77,11 @@ function buildCascadeDataSignature(steps = [], gmList = []) {
     const bdLen = Array.isArray(ctx?.tokenBreakdown?.children) ? ctx.tokenBreakdown.children.length : 0;
     tailGmPart += `|${i}:${u.inputTokens || 0}:${u.cacheReadTokens || 0}:${u.cacheCreationInputTokens || 0}:${u.outputTokens || u.responseOutputTokens || 0}:${u.thinkingOutputTokens || 0}:${cm.timeToFirstToken || ''}:${cm.streamingDuration || ''}:${ctx?.estimatedTokensUsed || 0}:${ctx?.maxContextTokens || 0}:${bdLen}`;
   }
-  return `${sLen}#${gLen}${tailStepPart}${tailGmPart}`;
+  const limitsCount = appState.modelContextLimits?.size || 0;
+  return `${sLen}#${gLen}@${limitsCount}${tailStepPart}${tailGmPart}`;
 }
+
+const MAX_EXTRA_PAGES = 40;
 
 /**
  * 增量同步指定会话的 Steps 与 GeneratorMetadata
@@ -117,7 +120,7 @@ async function syncCascadeData(cascadeId, forceFull = false) {
     const prevTotalTokens = cache.computed?.totalTokens || 0;
     const prevStatsSnap = cache.computed
       ? {
-          calls: cache.computed.requestSteps?.length || 0,
+          calls: cache.computed.validCallCount ?? cache.computed.requestSteps?.length ?? 0,
           uncachedInputTokens: cache.computed.uncachedInputTokens || 0,
           cacheReadTokens: cache.computed.cacheReadTokens || 0,
           cacheCreationTokens: cache.computed.cacheCreationTokens || 0,
@@ -148,16 +151,26 @@ async function syncCascadeData(cascadeId, forceFull = false) {
       })
     ]);
 
-    const firstSteps = firstStepResp?.steps || [];
-    if (firstSteps.length > 0 || stepStart === 0) {
+    let firstSteps = firstStepResp?.steps || [];
+    if (firstStepResp && (firstSteps.length > 0 || stepStart === 0)) {
       cache.steps.splice(stepStart, cache.steps.length - stepStart, ...firstSteps);
+    } else if (firstStepResp && stepStart > 0) {
+      // 会话分支或回退导致总步数短于 stepStart：从 0 全量重拉并截断旧尾部步骤
+      const fullStepResp = await callLsRpc('GetCascadeTrajectorySteps', {
+        cascadeId,
+        stepOffset: 0
+      });
+      if (fullStepResp) {
+        firstSteps = fullStepResp.steps || [];
+        cache.steps.splice(0, cache.steps.length, ...firstSteps);
+      }
     }
 
     // 若首次加载长会话单页返回 >= 50 条，继续向后拉齐剩余分页（提升上限支持超长 Agentic 会话）
     if (firstSteps.length >= 50) {
       const pageSize = firstSteps.length;
       let stepOffset = cache.steps.length;
-      for (let page = 0; page < 40; page++) {
+      for (let page = 0; page < MAX_EXTRA_PAGES; page++) {
         const stepResp = await callLsRpc('GetCascadeTrajectorySteps', {
           cascadeId,
           stepOffset
@@ -170,15 +183,25 @@ async function syncCascadeData(cascadeId, forceFull = false) {
       }
     }
 
-    const firstGm = firstGmResp?.generatorMetadata || [];
-    if (firstGm.length > 0 || gmStart === 0) {
+    let firstGm = firstGmResp?.generatorMetadata || [];
+    if (firstGmResp && (firstGm.length > 0 || gmStart === 0)) {
       cache.generatorMetadata.splice(gmStart, cache.generatorMetadata.length - gmStart, ...firstGm);
+    } else if (firstGmResp && gmStart > 0) {
+      // 会话分支或回退导致 GM 数量短于 gmStart：从 0 全量重拉并截断旧尾部记录
+      const fullGmResp = await callLsRpc('GetCascadeTrajectoryGeneratorMetadata', {
+        cascadeId,
+        generatorMetadataOffset: 0
+      });
+      if (fullGmResp) {
+        firstGm = fullGmResp.generatorMetadata || [];
+        cache.generatorMetadata.splice(0, cache.generatorMetadata.length, ...firstGm);
+      }
     }
 
     if (firstGm.length >= 50) {
       const gmPageSize = firstGm.length;
       let gmOffset = cache.generatorMetadata.length;
-      for (let page = 0; page < 20; page++) {
+      for (let page = 0; page < MAX_EXTRA_PAGES; page++) {
         const gmResp = await callLsRpc('GetCascadeTrajectoryGeneratorMetadata', {
           cascadeId,
           generatorMetadataOffset: gmOffset

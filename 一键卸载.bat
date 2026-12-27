@@ -39,7 +39,18 @@ if exist "%ProgramFiles%\Antigravity\Antigravity.exe" (
     goto :DONE
 )
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $exe = (Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'Antigravity.exe' -and $_.ExecutablePath } | Select-Object -First 1).ExecutablePath; if (-not $exe) { $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -like '*Antigravity*' } | Select-Object -First 1; if ($reg.InstallLocation) { $p = Join-Path $reg.InstallLocation 'Antigravity.exe'; if (Test-Path -LiteralPath $p) { $exe = $p } } }; if ($exe -and (Test-Path -LiteralPath $exe)) { $env:ELECTRON_RUN_AS_NODE='1'; & $exe '%~dp0scripts\cli\uninstall.js' %*; exit $LASTEXITCODE } else { Write-Host '[Error] Neither Node.js nor Antigravity.exe was found on this machine.'; exit 1 }"
+set "AGY_HS_SCRIPT=%~dp0scripts\cli\uninstall.js"
+set "AGY_HS_FIXED_ARG="
+set "AGY_HS_ARG_1=%~1"
+set "AGY_HS_ARG_2=%~2"
+set "AGY_HS_ARG_3=%~3"
+set "AGY_HS_ARG_4=%~4"
+set "AGY_HS_ARG_5=%~5"
+set "AGY_HS_ARG_6=%~6"
+set "AGY_HS_ARG_7=%~7"
+set "AGY_HS_ARG_8=%~8"
+set "AGY_HS_ARG_9=%~9"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $exe = (Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'Antigravity.exe' -and $_.ExecutablePath } | Select-Object -First 1).ExecutablePath; if (-not $exe) { $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -like '*Antigravity*' } | Select-Object -First 1; if ($reg.InstallLocation) { $p = Join-Path $reg.InstallLocation 'Antigravity.exe'; if (Test-Path -LiteralPath $p) { $exe = $p } } }; if ($exe -and (Test-Path -LiteralPath $exe)) { $cliArgs = @(); if ($env:AGY_HS_FIXED_ARG) { $cliArgs += $env:AGY_HS_FIXED_ARG }; for ($i = 1; $i -le 9; $i++) { $v = [Environment]::GetEnvironmentVariable(('AGY_HS_ARG_' + $i)); if ($v) { $cliArgs += $v } }; $env:ELECTRON_RUN_AS_NODE='1'; & $exe $env:AGY_HS_SCRIPT @cliArgs; exit $LASTEXITCODE } else { Write-Host '[Error] Neither Node.js nor Antigravity.exe was found on this machine.'; exit 1 }"
 set "EXIT_CODE=%ERRORLEVEL%"
 
 :DONE

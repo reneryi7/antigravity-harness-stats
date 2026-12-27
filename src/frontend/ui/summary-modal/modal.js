@@ -1,10 +1,17 @@
 'use strict';
 
+const {
+  TREND_TOOLTIP_ID,
+  MIN_COST_RATE_PER_MILLION,
+  MAX_COST_RATE_PER_MILLION
+} = require('../../core/constants');
 const { appState, runtimeHooks } = require('../../core/state');
 const {
   getSettings,
   updateSettings,
-  resetSettings
+  resetSettings,
+  sanitizeCostRate,
+  calculateLocalEstimatedCost
 } = require('../../core/settings-store');
 const {
   formatCompactTokens,
@@ -16,20 +23,25 @@ const {
   formatDateTimeLocalInput,
   formatRangeTimeCompact,
   formatLatencySec,
+  formatUsdCost,
   escapeHtmlAttr
 } = require('../../core/formatters');
 const { ICONS } = require('../../core/icons');
+const { isValidUuid } = require('../../services/pane-resolver');
 const {
   loadAccountUsageStore,
   listKnownAccounts
 } = require('../../engines/account-usage');
 const {
+  UNATTRIBUTED_ACCOUNT_ID,
+  loadGlobalIndexCache,
   aggregateGlobalStatsForRange,
   clearGlobalIndexCache
 } = require('../../engines/global-usage');
 const { injectStyles } = require('../styles-injector');
+const { applyColorSchemeToRoot } = require('../theme-sync');
 const { hidePopoverImmediate } = require('../popover');
-const { isNativeBridgeMissing, mountOrUpdateTopSummaryButton } = require('../top-header');
+const { TOP_BTN_ID, isNativeBridgeMissing, mountOrUpdateTopSummaryButton } = require('../top-header');
 const {
   SUMMARY_BACKDROP_ID,
   SUMMARY_MODAL_ID,
@@ -40,11 +52,25 @@ const {
 const {
   renderHeatmapInspectorInnerHtml,
   renderHeatmapPanelHtml,
+  renderTrendTooltipHtml,
   renderTrendPanelHtml,
+  renderDrilldownPanelHtml,
+  renderCostEstimateBannerHtml,
   renderModelsPanelHtml,
   renderInsightsPanelHtml,
   buildSummaryMarkdownReport
 } = require('./panels');
+const {
+  buildExportFilename,
+  buildSummaryCsvReport,
+  buildSummaryJsonReport,
+  triggerBrowserDownload
+} = require('./exporter');
+const {
+  collectHealthDiagnosticsSnapshot,
+  buildHealthDiagnosticSummary,
+  renderHealthCardInnerHtml
+} = require('./health-diagnostics');
 const { renderSettingsViewHtml } = require('./settings-view');
 
 function fallbackCopyText(text) {
@@ -60,12 +86,42 @@ function fallbackCopyText(text) {
   } catch {}
 }
 
-/** 构造汇总聚合过滤选项（联动多账号筛选、工作区下钻与上期环比） */
+function copyTextWithFeedback(text, onDone) {
+  const finish = () => {
+    try {
+      onDone?.();
+    } catch {}
+  };
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    navigator.clipboard
+      .writeText(text)
+      .then(finish)
+      .catch(() => {
+        fallbackCopyText(text);
+        finish();
+      });
+  } else {
+    fallbackCopyText(text);
+    finish();
+  }
+}
+
+/** 构造汇总聚合过滤选项（联动多账号筛选、生效时间窗、严格归因隔离、工作区下钻与上期环比） */
 function getSummaryFilterOpts(includePreviousPeriod = false) {
   const summaryState = appState.summaryState;
   const store = loadAccountUsageStore();
+  const accountFilterId = summaryState.accountFilterId || '';
+  const acctRec =
+    accountFilterId && accountFilterId !== UNATTRIBUTED_ACCOUNT_ID
+      ? store?.accounts?.[accountFilterId]
+      : null;
+  const accountActiveSinceMs = Number(acctRec?.activeSinceAt || acctRec?.firstSeenAt || 0) || 0;
   return {
-    accountFilterId: summaryState.accountFilterId || '',
+    accountFilterId,
+    accountActiveSinceMs,
+    strictAccountAttribution: Boolean(
+      accountFilterId && accountFilterId !== UNATTRIBUTED_ACCOUNT_ID
+    ),
     workspaceFilter: summaryState.workspaceFilter || '',
     convAccountMap: store?.convAccountMap || null,
     includePreviousPeriod
@@ -104,22 +160,440 @@ function resolveAccountChipLabel(acctId, idx, knownAccounts, maskIdentity) {
   return acctId.length > 14 ? `${acctId.slice(0, 12)}…` : acctId;
 }
 
+/** 解析某 YYYY-MM-DD 日期在当前统计区间内的裁剪起止毫秒边界 */
+function resolveDayDrillBounds(dayKey, bounds, rawStartAttr = 0, rawEndAttr = 0) {
+  const sAttr = Number(rawStartAttr);
+  const eAttr = Number(rawEndAttr);
+  if (Number.isFinite(sAttr) && Number.isFinite(eAttr) && sAttr > 0 && eAttr >= sAttr) {
+    return { startMs: sAttr, endMs: eAttr };
+  }
+  const m = String(dayKey || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) {
+    const startDate = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
+    const endDate = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1, 0, 0, 0, 0);
+    const startMs = Math.max(bounds.startMs, startDate.getTime());
+    const endMs = Math.max(startMs, Math.min(bounds.endMs, endDate.getTime()));
+    return { startMs, endMs };
+  }
+  return { startMs: bounds.startMs, endMs: bounds.endMs };
+}
+
+/** 切换或取消趋势柱/热力图日期下钻（再次点击同柱/同日自动取消） */
+function toggleDrilldown(nextDrill) {
+  const summaryState = appState.summaryState;
+  if (!nextDrill || !nextDrill.kind || !nextDrill.key) {
+    summaryState.drilldown = null;
+    return null;
+  }
+  const cur = summaryState.drilldown;
+  if (cur && cur.kind === nextDrill.kind && cur.key === nextDrill.key) {
+    summaryState.drilldown = null;
+    return null;
+  }
+  summaryState.drilldown = {
+    kind: nextDrill.kind,
+    key: String(nextDrill.key),
+    label: String(nextDrill.label || nextDrill.key),
+    startMs: Number(nextDrill.startMs) || 0,
+    endMs: Number(nextDrill.endMs) || 0,
+    source: nextDrill.source || 'trend'
+  };
+  if (nextDrill.kind === 'day') {
+    summaryState.selectedDayKey = String(nextDrill.key);
+  }
+  return summaryState.drilldown;
+}
+
+/**
+ * 安全路由/URL 导航跳转至指定会话并关闭汇总弹窗
+ * 严格校验 UUID 杜绝开放重定向与非法路径注入；优先复用同源 SPA 路由（侧边栏链接或 history.pushState + popstate）
+ */
+function navigateToConversation(cascadeId) {
+  if (!isValidUuid(cascadeId)) {
+    return { ok: false, reason: 'invalid_conversation_id' };
+  }
+  const cid = cascadeId.trim();
+
+  // 1. 若宿主页面侧边栏已存在该会话的原生同源 <a> 链接，优先点击以无缝触发宿主路由
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    try {
+      const links = document.querySelectorAll(`a[href*="/c/${cid}"]`);
+      for (let i = 0; i < links.length; i++) {
+        const link = links[i];
+        if (!link || link.closest?.(`#${SUMMARY_BACKDROP_ID}`)) continue;
+        const href = String(link.getAttribute?.('href') || '').trim();
+        if (!href || href.startsWith('//')) continue;
+        if (typeof location !== 'undefined') {
+          try {
+            const baseUrl = new URL(location.href);
+            const parsed = new URL(href, baseUrl.origin);
+            if (parsed.origin !== baseUrl.origin) continue;
+            if (parsed.pathname !== `/c/${cid}`) continue;
+          } catch {
+            continue;
+          }
+        } else if (href !== `/c/${cid}`) {
+          continue;
+        }
+        if (typeof link.click === 'function') {
+          closeSummaryModal();
+          link.click();
+          return { ok: true, targetUrl: `/c/${cid}`, method: 'dom-link' };
+        }
+      }
+    } catch {}
+  }
+
+  // 2. 根据当前 URL 模式构造安全的同源相对路径（默认 /c/<uuid>，若当前为 query 参数路由则保留路径更新参数）
+  let targetUrl = `/c/${cid}`;
+  if (typeof location !== 'undefined') {
+    try {
+      const pathname = String(location.pathname || '/');
+      const search = String(location.search || '');
+      if (!/\/c\/[0-9a-f-]{36}/i.test(pathname) && search) {
+        const params = new URLSearchParams(search);
+        if (params.has('cascadeId') || params.has('conversationId')) {
+          const key = params.has('cascadeId') ? 'cascadeId' : 'conversationId';
+          params.set(key, cid);
+          targetUrl = `${pathname}?${params.toString()}`;
+        }
+      }
+    } catch {}
+  }
+
+  // 3. 优先通过 history.pushState + popstate 事件无刷新切换 SPA 路由
+  if (typeof window !== 'undefined' && typeof window.history?.pushState === 'function') {
+    try {
+      closeSummaryModal();
+      window.history.pushState(null, '', targetUrl);
+      if (typeof window.dispatchEvent === 'function') {
+        const popEvt =
+          typeof PopStateEvent === 'function'
+            ? new PopStateEvent('popstate', { state: null })
+            : { type: 'popstate', state: null };
+        window.dispatchEvent(popEvt);
+      }
+      return { ok: true, targetUrl, method: 'pushState' };
+    } catch {}
+  }
+
+  // 4. 兜底同源相对跳转
+  if (typeof location !== 'undefined') {
+    try {
+      if (typeof location.assign === 'function') {
+        closeSummaryModal();
+        location.assign(targetUrl);
+        return { ok: true, targetUrl, method: 'location-assign' };
+      }
+      if (typeof location.setHref === 'function') {
+        closeSummaryModal();
+        location.setHref(targetUrl);
+        return { ok: true, targetUrl, method: 'location-href' };
+      }
+    } catch {}
+  }
+
+  return { ok: false, reason: 'navigation_unavailable', targetUrl };
+}
+
+/** 高消耗会话榜/下钻列表：一键复制会话 ID 与标题（含就地按钮状态反馈） */
+function copyConversationInfo(convId, convTitle, btnEl = null) {
+  const id = String(convId || '').trim();
+  if (!id) return false;
+  const title = String(convTitle || '').trim();
+  const payload = title ? `${title} (${id})` : id;
+  const summaryState = appState.summaryState;
+
+  copyTextWithFeedback(payload, () => {
+    summaryState.rowCopyConvId = id;
+    if (summaryState.rowCopyTimer) {
+      clearTimeout(summaryState.rowCopyTimer);
+      summaryState.rowCopyTimer = null;
+    }
+
+    const modal = document.getElementById(SUMMARY_MODAL_ID);
+    const updateButtons = (activeId) => {
+      const targets = modal
+        ? Array.from(modal.querySelectorAll('[data-hs-copy-conv-id]'))
+        : [];
+      if (btnEl && !targets.includes(btnEl)) targets.push(btnEl);
+      for (let i = 0; i < targets.length; i++) {
+        const b = targets[i];
+        const bId = b.getAttribute?.('data-hs-copy-conv-id') || '';
+        const bTitle = b.getAttribute?.('data-hs-copy-conv-title') || bId;
+        const isHit = Boolean(activeId && bId === activeId);
+        b.classList?.toggle('is-copied', isHit);
+        b.setAttribute?.('aria-label', isHit ? `已复制 ${bTitle}` : `复制会话 ID 与标题: ${bTitle}`);
+        b.setAttribute?.('title', isHit ? '已复制会话 ID 与标题' : '复制会话 ID 与标题');
+        b.innerHTML = isHit ? ICONS.check : ICONS.copy;
+      }
+    };
+
+    updateButtons(id);
+    summaryState.rowCopyTimer = setTimeout(() => {
+      summaryState.rowCopyTimer = null;
+      summaryState.rowCopyConvId = '';
+      if (appState.isDisposed) return;
+      updateButtons('');
+    }, 1600);
+  });
+  return true;
+}
+
+/** 确保趋势柱自定义悬浮 Tooltip 节点存在（挂载于 backdrop 层，避免被弹窗滚动区裁剪） */
+function ensureTrendTooltipElement() {
+  let tip = document.getElementById(TREND_TOOLTIP_ID);
+  if (tip) return tip;
+  const backdrop = document.getElementById(SUMMARY_BACKDROP_ID);
+  if (!backdrop) return null;
+
+  tip = document.createElement('div');
+  tip.id = TREND_TOOLTIP_ID;
+  tip.className = 'agy-hs-trend-tooltip';
+  tip.setAttribute('role', 'tooltip');
+  tip.setAttribute('hidden', '');
+  tip.style.display = 'none';
+  applyColorSchemeToRoot(tip);
+
+  tip.addEventListener('mouseover', () => {
+    if (appState.summaryState.trendTooltipTimer) {
+      clearTimeout(appState.summaryState.trendTooltipTimer);
+      appState.summaryState.trendTooltipTimer = null;
+    }
+  });
+  tip.addEventListener('mouseleave', () => {
+    scheduleHideTrendTooltip(90);
+  });
+
+  backdrop.appendChild(tip);
+  return tip;
+}
+
+function hideTrendTooltipImmediate() {
+  const summaryState = appState.summaryState;
+  if (summaryState.trendTooltipTimer) {
+    clearTimeout(summaryState.trendTooltipTimer);
+    summaryState.trendTooltipTimer = null;
+  }
+  const prevAnchor = summaryState.trendTooltipAnchorEl;
+  if (prevAnchor && prevAnchor.getAttribute?.('aria-describedby') === TREND_TOOLTIP_ID) {
+    prevAnchor.removeAttribute?.('aria-describedby');
+  }
+  summaryState.trendTooltipAnchorEl = null;
+  summaryState.trendTooltipOpen = false;
+
+  const tip = document.getElementById(TREND_TOOLTIP_ID);
+  if (tip) {
+    tip.classList.remove('is-visible');
+    tip.style.display = 'none';
+    tip.setAttribute('hidden', '');
+  }
+}
+
+function scheduleHideTrendTooltip(delayMs = 110) {
+  const summaryState = appState.summaryState;
+  if (summaryState.trendTooltipTimer) {
+    clearTimeout(summaryState.trendTooltipTimer);
+    summaryState.trendTooltipTimer = null;
+  }
+  summaryState.trendTooltipTimer = setTimeout(() => {
+    summaryState.trendTooltipTimer = null;
+    if (!appState.isDisposed) {
+      hideTrendTooltipImmediate();
+    }
+  }, delayMs);
+}
+
+/** 展示并自适应定位趋势柱状图悬浮/聚焦明细 Tooltip（支持上下自动翻转与左右视口防溢出） */
+function showTrendTooltipForBar(barEl, options = {}) {
+  if (!barEl) return false;
+  const summaryState = appState.summaryState;
+  if (summaryState.trendTooltipTimer) {
+    clearTimeout(summaryState.trendTooltipTimer);
+    summaryState.trendTooltipTimer = null;
+  }
+
+  const tip = ensureTrendTooltipElement();
+  if (!tip) return false;
+
+  if (
+    !options.force &&
+    summaryState.trendTooltipOpen &&
+    summaryState.trendTooltipAnchorEl === barEl &&
+    !tip.hasAttribute?.('hidden') &&
+    tip.style.display === 'block'
+  ) {
+    return true;
+  }
+
+  const idx = Number(barEl.getAttribute?.('data-hs-trend-idx'));
+  const cachedBuckets = Array.isArray(summaryState.trendBucketsCache)
+    ? summaryState.trendBucketsCache
+    : [];
+  const bucket =
+    Number.isInteger(idx) && idx >= 0 && idx < cachedBuckets.length
+      ? cachedBuckets[idx]
+      : {
+          label: barEl.getAttribute?.('data-hs-drill-label') || '',
+          fullLabel: barEl.getAttribute?.('data-hs-drill-label') || '',
+          dayKey: barEl.getAttribute?.('data-hs-drill-key') || '',
+          totalTokens: 0,
+          uncachedInputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          thinkingOutputTokens: 0,
+          calls: 0,
+          sessionsCount: 0,
+          cacheHitRate: 0
+        };
+
+  const drillKind = barEl.getAttribute?.('data-hs-drill-kind') || (summaryState.trendUseHourly ? 'hour' : 'day');
+  const drillKey = barEl.getAttribute?.('data-hs-drill-key') || '';
+  const isDrilled = Boolean(
+    summaryState.drilldown &&
+      summaryState.drilldown.kind === drillKind &&
+      summaryState.drilldown.key === drillKey
+  );
+  const s = getSettings();
+
+  tip.innerHTML = renderTrendTooltipHtml(bucket, {
+    useHourly: drillKind === 'hour',
+    isDrilled,
+    enableCostEstimate: !!s.enableCostEstimate,
+    costRates: s.costRates
+  });
+  applyColorSchemeToRoot(tip);
+  tip.removeAttribute('hidden');
+  tip.style.display = 'block';
+  tip.classList.add('is-visible');
+
+  // 自适应定位：优先柱子上方，顶部空间不足时自动翻至下方，水平居中并严格钳位至视口边界内
+  const anchorRect = barEl.getBoundingClientRect?.() || {
+    left: 200,
+    top: 240,
+    right: 224,
+    bottom: 332,
+    width: 24,
+    height: 92
+  };
+  const tipRect = tip.getBoundingClientRect?.() || { width: 256, height: 158 };
+  const tipW = tipRect.width > 0 ? tipRect.width : 256;
+  const tipH = tipRect.height > 0 ? tipRect.height : 158;
+  const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+  const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+
+  let placement = 'top';
+  let top = anchorRect.top - tipH - 10;
+  if (top < 12) {
+    placement = 'bottom';
+    top = anchorRect.bottom + 10;
+  }
+  top = Math.max(8, Math.min(vh - tipH - 8, top));
+
+  const anchorCenterX = anchorRect.left + anchorRect.width / 2;
+  let left = anchorCenterX - tipW / 2;
+  left = Math.max(10, Math.min(vw - tipW - 10, left));
+  const arrowX = Math.max(14, Math.min(tipW - 14, anchorCenterX - left));
+
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+  tip.setAttribute('data-placement', placement);
+  if (typeof tip.style.setProperty === 'function') {
+    tip.style.setProperty('--agy-hs-tip-arrow-x', `${Math.round(arrowX)}px`);
+  }
+
+  const prevAnchor = summaryState.trendTooltipAnchorEl;
+  if (prevAnchor && prevAnchor !== barEl && prevAnchor.getAttribute?.('aria-describedby') === TREND_TOOLTIP_ID) {
+    prevAnchor.removeAttribute?.('aria-describedby');
+  }
+  barEl.setAttribute?.('aria-describedby', TREND_TOOLTIP_ID);
+  summaryState.trendTooltipAnchorEl = barEl;
+  summaryState.trendTooltipOpen = true;
+  return true;
+}
+
+/** 一键导出当前筛选条件下的 CSV 或 JSON 报表（遵守隐私脱敏与本地单价设置） */
+function exportSummaryData(format = 'csv') {
+  const summaryState = appState.summaryState;
+  const bounds = getActiveRangeBounds();
+  const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(false));
+  const drilldown = summaryState.drilldown || null;
+  const drilldownStats = drilldown
+    ? aggregateGlobalStatsForRange(drilldown.startMs, drilldown.endMs, getSummaryFilterOpts(false))
+    : null;
+  const s = getSettings();
+  const knownAccounts = listKnownAccounts();
+  const useHourly = summaryState.preset === '24h' || bounds.spanDays <= 2;
+
+  const exportOpts = {
+    preset: summaryState.preset,
+    accountFilterId: summaryState.accountFilterId || '',
+    workspaceFilter: summaryState.workspaceFilter || '',
+    maskAccountIdentity: !!s.maskAccountIdentity,
+    knownAccounts,
+    enableCostEstimate: !!s.enableCostEstimate,
+    costRates: s.costRates,
+    useHourly,
+    drilldown,
+    drilldownStats
+  };
+
+  const isJson = format === 'json';
+  const content = isJson
+    ? buildSummaryJsonReport(stats, bounds, exportOpts)
+    : buildSummaryCsvReport(stats, bounds, exportOpts);
+  const filename = buildExportFilename(summaryState.preset, isJson ? 'json' : 'csv');
+  const mimeType = isJson ? 'application/json;charset=utf-8' : 'text/csv;charset=utf-8';
+  const downloaded = triggerBrowserDownload(content, filename, mimeType);
+
+  const actionName = isJson ? 'export-json' : 'export-csv';
+  const timerKey = isJson ? 'json' : 'csv';
+  const btn = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="${actionName}"]`);
+  if (btn && downloaded) {
+    const labelText = isJson ? 'JSON' : 'CSV';
+    btn.innerHTML = `${ICONS.check}<span>已导出</span>`;
+    if (!summaryState.exportFeedbackTimers || typeof summaryState.exportFeedbackTimers !== 'object') {
+      summaryState.exportFeedbackTimers = { csv: null, json: null };
+    }
+    if (summaryState.exportFeedbackTimers[timerKey]) {
+      clearTimeout(summaryState.exportFeedbackTimers[timerKey]);
+      summaryState.exportFeedbackTimers[timerKey] = null;
+    }
+    summaryState.exportFeedbackTimers[timerKey] = setTimeout(() => {
+      summaryState.exportFeedbackTimers[timerKey] = null;
+      if (appState.isDisposed) return;
+      const btnNow = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="${actionName}"]`);
+      if (btnNow) btnNow.innerHTML = `${ICONS.download}<span>${labelText}</span>`;
+    }, 1600);
+  }
+
+  return { ok: downloaded, filename, content };
+}
+
 /** 复制当前选定时间段的 Markdown 使用汇总报告 */
 function copySummaryMarkdown() {
   const summaryState = appState.summaryState;
   const bounds = getActiveRangeBounds();
   const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(false));
-  const maskIdentity = !!getSettings().maskAccountIdentity;
+  const s = getSettings();
+  const maskIdentity = !!s.maskAccountIdentity;
   const mdText = buildSummaryMarkdownReport(stats, bounds, {
     workspaceFilter: summaryState.workspaceFilter || '',
-    accountLabel: summaryState.accountFilterId
-      ? maskIdentity
-        ? '已隐藏账号'
+    drilldownLabel: summaryState.drilldown?.label || '',
+    enableCostEstimate: !!s.enableCostEstimate,
+    costRates: s.costRates,
+    accountLabel:
+      summaryState.accountFilterId === UNATTRIBUTED_ACCOUNT_ID
+        ? '未归因历史会话'
         : summaryState.accountFilterId
-      : ''
+          ? maskIdentity
+            ? '已隐藏账号'
+            : summaryState.accountFilterId
+          : ''
   });
 
-  const finishCopyFeedback = () => {
+  copyTextWithFeedback(mdText, () => {
     summaryState.copySuccess = true;
     if (summaryState.copyTimer) clearTimeout(summaryState.copyTimer);
     const copyBtn = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="copy"]`);
@@ -127,24 +601,69 @@ function copySummaryMarkdown() {
       copyBtn.innerHTML = `${ICONS.check}<span>已复制</span>`;
     }
     summaryState.copyTimer = setTimeout(() => {
+      summaryState.copyTimer = null;
       summaryState.copySuccess = false;
+      if (appState.isDisposed) return;
       const btnNow = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="copy"]`);
       if (btnNow) btnNow.innerHTML = `${ICONS.copy}<span>复制报告</span>`;
     }, 1800);
-  };
+  });
+}
 
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard
-      .writeText(mdText)
-      .then(finishCopyFeedback)
-      .catch(() => {
-        fallbackCopyText(mdText);
-        finishCopyFeedback();
-      });
-  } else {
-    fallbackCopyText(mdText);
-    finishCopyFeedback();
+/** 复制扩展运行健康自检摘要（遵守隐私脱敏设置，就地更新按钮反馈不重建设置页） */
+function copyHealthDiagnosticsSummary() {
+  const summaryState = appState.summaryState;
+  const s = getSettings();
+  const snap = collectHealthDiagnosticsSnapshot();
+  const text = buildHealthDiagnosticSummary(snap, {
+    maskAccountIdentity: !!s.maskAccountIdentity
+  });
+
+  copyTextWithFeedback(text, () => {
+    summaryState.healthCopySuccess = true;
+    if (summaryState.healthCopyTimer) {
+      clearTimeout(summaryState.healthCopyTimer);
+      summaryState.healthCopyTimer = null;
+    }
+    const copyBtn = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="copy-health"]`);
+    if (copyBtn) {
+      copyBtn.innerHTML = `${ICONS.check}<span>已复制摘要</span>`;
+    }
+    summaryState.healthCopyTimer = setTimeout(() => {
+      summaryState.healthCopyTimer = null;
+      summaryState.healthCopySuccess = false;
+      if (appState.isDisposed) return;
+      const btnNow = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="copy-health"]`);
+      if (btnNow) btnNow.innerHTML = `${ICONS.copy}<span>复制诊断摘要</span>`;
+    }, 1800);
+  });
+
+  return text;
+}
+
+/** 就地刷新设置页「运行健康自检卡片」（保留当前键盘焦点） */
+function updateHealthCardInPlace() {
+  const modal = document.getElementById(SUMMARY_MODAL_ID);
+  if (!modal || appState.summaryState.activeTab !== 'settings') return false;
+  const card = modal.querySelector('[data-hs-health-card]');
+  if (!card) return false;
+
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  const activeAction =
+    activeEl && card.contains(activeEl) ? activeEl.getAttribute?.('data-hs-action') || '' : '';
+
+  const s = getSettings();
+  const snap = collectHealthDiagnosticsSnapshot();
+  card.innerHTML = renderHealthCardInnerHtml(snap, {
+    copySuccess: appState.summaryState.healthCopySuccess,
+    maskAccountIdentity: s.maskAccountIdentity
+  });
+
+  if (activeAction) {
+    const nextBtn = card.querySelector(`[data-hs-action="${activeAction}"]`);
+    if (nextBtn) focusElementSafely(nextBtn);
   }
+  return true;
 }
 
 /** 就地更新热力图底部单日详情检视条（零闪烁） */
@@ -161,16 +680,149 @@ function updateHeatmapInspectorInPlace(dayKey) {
   const bounds = getActiveRangeBounds();
   const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(false));
   const dayObj = (stats.dailySeries || []).find((d) => d.dayKey === dayKey);
-  inspector.innerHTML = renderHeatmapInspectorInnerHtml(dayObj);
+  const s = getSettings();
+  inspector.innerHTML = renderHeatmapInspectorInnerHtml(dayObj, {
+    drilldown: appState.summaryState.drilldown,
+    enableCostEstimate: !!s.enableCostEstimate,
+    costRates: s.costRates
+  });
+}
+
+/** 收集模态窗内当前可键盘聚焦的交互元素（兼容原生 DOM 与轻量 mock-dom） */
+function getModalFocusableElements(modal) {
+  if (!modal) return [];
+  const candidates = modal.querySelectorAll('button, a, input, select, textarea, [tabindex]');
+  const result = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const el = candidates[i];
+    if (!el || el.disabled || el.getAttribute?.('disabled') !== null) continue;
+    if (el.getAttribute?.('aria-hidden') === 'true') continue;
+    if (el.tagName === 'A' && !el.hasAttribute?.('href')) continue;
+    const ti = el.getAttribute?.('tabindex');
+    if (ti !== null && ti !== undefined && Number(ti) < 0) continue;
+
+    let hidden = false;
+    let cur = el;
+    while (cur && cur !== modal) {
+      if (
+        cur.hidden === true ||
+        cur.style?.display === 'none' ||
+        cur.style?.visibility === 'hidden' ||
+        cur.hasAttribute?.('hidden')
+      ) {
+        hidden = true;
+        break;
+      }
+      if (typeof getComputedStyle === 'function') {
+        try {
+          const cs = getComputedStyle(cur);
+          if (cs?.display === 'none' || cs?.visibility === 'hidden') {
+            hidden = true;
+            break;
+          }
+        } catch {}
+      }
+      cur = cur.parentElement;
+    }
+    if (!hidden) result.push(el);
+  }
+  return result;
+}
+
+function focusElementSafely(el) {
+  if (!el || typeof el.focus !== 'function') return;
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    try {
+      el.focus();
+    } catch {}
+  }
+}
+
+/** 设置页就地局部更新 DOM（切换开关、默认周期、阈值、费用估算单价或清空缓存时不重建 modal.innerHTML，完整保留键盘焦点） */
+function syncSettingsViewInPlace() {
+  const modal = document.getElementById(SUMMARY_MODAL_ID);
+  if (!modal || appState.summaryState.activeTab !== 'settings') return false;
+  const wrap = modal.querySelector('.agy-hs-settings-wrap');
+  if (!wrap) return false;
+
+  const s = getSettings();
+  const switches = wrap.querySelectorAll('[data-hs-setting-toggle]');
+  for (let i = 0; i < switches.length; i++) {
+    const btn = switches[i];
+    const key = btn.getAttribute('data-hs-setting-toggle');
+    if (!key) continue;
+    const checked = !!s[key];
+    btn.classList.toggle('on', checked);
+    btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+  }
+
+  const presetBtns = wrap.querySelectorAll('[data-hs-setting-preset]');
+  for (let i = 0; i < presetBtns.length; i++) {
+    const btn = presetBtns[i];
+    const isActive = btn.getAttribute('data-hs-setting-preset') === s.defaultSummaryPreset;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+  }
+
+  const warnBtns = wrap.querySelectorAll('[data-hs-setting-warn]');
+  for (let i = 0; i < warnBtns.length; i++) {
+    const btn = warnBtns[i];
+    const isActive = Number(btn.getAttribute('data-hs-setting-warn')) === Number(s.quotaWarnThreshold);
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+  }
+
+  // 纯本地费用估算表单显隐与单价输入就地同步（跳过当前正聚焦的输入框，绝不打断键入与焦点）
+  const costForm = wrap.querySelector('[data-hs-cost-form]');
+  if (costForm) {
+    costForm.hidden = !s.enableCostEstimate;
+    if (s.enableCostEstimate) costForm.removeAttribute('hidden');
+    else costForm.setAttribute('hidden', '');
+  }
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  const rateInputs = wrap.querySelectorAll('[data-hs-cost-rate]');
+  for (let i = 0; i < rateInputs.length; i++) {
+    const input = rateInputs[i];
+    if (input === activeEl) continue;
+    const rateKey = input.getAttribute('data-hs-cost-rate');
+    if (!rateKey || !s.costRates || s.costRates[rateKey] === undefined) continue;
+    const nextVal = String(s.costRates[rateKey]);
+    if (input.value !== nextVal) {
+      input.value = nextVal;
+    }
+  }
+
+  const indexedEl = wrap.querySelector('[data-hs-indexed-count]');
+  if (indexedEl) {
+    indexedEl.textContent = String(Object.keys(loadGlobalIndexCache().convs || {}).length);
+  }
+
+  // 若健康卡片当前无内部焦点且非单价键入态，顺带就地刷新（保持隐私开关与缓存计数实时一致）
+  const healthCard = wrap.querySelector('[data-hs-health-card]');
+  const isEditingCostRate = Boolean(activeEl?.hasAttribute?.('data-hs-cost-rate'));
+  if (healthCard && !isEditingCostRate && (!activeEl || !healthCard.contains(activeEl))) {
+    updateHealthCardInPlace();
+  }
+
+  return true;
 }
 
 /** 渲染汇总与设置模态窗内容 */
-function renderSummaryModalContent() {
+function renderSummaryModalContent(options = {}) {
   const modal = document.getElementById(SUMMARY_MODAL_ID);
   if (!modal) return;
   const summaryState = appState.summaryState;
   const isSettingsTab = summaryState.activeTab === 'settings';
 
+  if (isSettingsTab && !options?.forceFullRebuild && syncSettingsViewInPlace()) {
+    return;
+  }
+
+  hideTrendTooltipImmediate();
+
+  const s = getSettings();
   const bounds = getActiveRangeBounds();
   const stats = isSettingsTab
     ? null
@@ -213,12 +865,24 @@ function renderSummaryModalContent() {
       ...new Set([
         ...knownAccounts.map((a) => a.id),
         ...(stats.availableAccountIds || []),
-        ...(summaryState.accountFilterId ? [summaryState.accountFilterId] : [])
+        ...(summaryState.accountFilterId && summaryState.accountFilterId !== UNATTRIBUTED_ACCOUNT_ID
+          ? [summaryState.accountFilterId]
+          : [])
       ])
     ];
-    const showAccountFilter = accountIdPool.length > 1 || Boolean(summaryState.accountFilterId);
-    if (showAccountFilter || summaryState.workspaceFilter) {
-      const maskIdentity = !!getSettings().maskAccountIdentity;
+    const hasUnattributed =
+      (stats.unattributedConvCount || 0) > 0 ||
+      summaryState.accountFilterId === UNATTRIBUTED_ACCOUNT_ID;
+    const showAccountFilter =
+      accountIdPool.length > 1 ||
+      (accountIdPool.length === 1 && hasUnattributed) ||
+      Boolean(summaryState.accountFilterId);
+    const activeDrilldown = summaryState.drilldown || null;
+    if (showAccountFilter || summaryState.workspaceFilter || activeDrilldown) {
+      const maskIdentity = !!s.maskAccountIdentity;
+      const unattributedChipHtml = hasUnattributed
+        ? `<button type="button" class="agy-hs-filter-chip ${summaryState.accountFilterId === UNATTRIBUTED_ACCOUNT_ID ? 'active' : ''}" data-hs-account-filter="${UNATTRIBUTED_ACCOUNT_ID}" title="尚未归属到具体账号的历史或后台会话（独立分组，不污染各账号统计）">未归因 (${stats.unattributedConvCount || 0})</button>`
+        : '';
       const acctChipsHtml = showAccountFilter
         ? `<div class="agy-hs-filter-group">
             <span class="agy-hs-filter-label">账号</span>
@@ -229,6 +893,7 @@ function renderSummaryModalContent() {
                 return `<button type="button" class="agy-hs-filter-chip ${summaryState.accountFilterId === aid ? 'active' : ''}" data-hs-account-filter="${escapeHtmlAttr(aid)}" title="${escapeHtmlAttr(maskIdentity ? lbl : aid)}">${escapeHtmlAttr(lbl)}</button>`;
               })
               .join('')}
+            ${unattributedChipHtml}
           </div>`
         : '';
       const wsChipHtml = summaryState.workspaceFilter
@@ -240,7 +905,16 @@ function renderSummaryModalContent() {
             </button>
           </div>`
         : '';
-      filterBarHtml = `<div class="agy-hs-filter-bar">${acctChipsHtml}${wsChipHtml}</div>`;
+      const drillChipHtml = activeDrilldown
+        ? `<div class="agy-hs-filter-group">
+            <span class="agy-hs-filter-label">下钻</span>
+            <button type="button" class="agy-hs-filter-chip active agy-hs-filter-chip-drill" data-hs-clear-drilldown="1" title="点击一键清除当前时间下钻">
+              <span>${escapeHtmlAttr(activeDrilldown.label)}</span>
+              <span aria-hidden="true">×</span>
+            </button>
+          </div>`
+        : '';
+      filterBarHtml = `<div class="agy-hs-filter-bar">${acctChipsHtml}${wsChipHtml}${drillChipHtml}</div>`;
     }
 
     const totalTokSafe = Math.max(1, stats.totalTokens);
@@ -263,6 +937,35 @@ function renderSummaryModalContent() {
         ? `另检测到 ${stats.totalFailedCalls} 次空输出/失败重试，已从均耗与 TTFT 中剔除`
         : '区间内产生 Token 的有效模型推理次数';
 
+    const enableCostEstimate = !!s.enableCostEstimate;
+    const costOpts = {
+      enableCostEstimate,
+      costRates: s.costRates,
+      drilldown: activeDrilldown,
+      copiedConvId: summaryState.rowCopyConvId || ''
+    };
+    let kpiCostSubHtml = '';
+    let costBannerHtml = '';
+    if (enableCostEstimate) {
+      const curCost = calculateLocalEstimatedCost(stats, s.costRates);
+      const prevCost = prev ? calculateLocalEstimatedCost(prev, s.costRates) : null;
+      const costDeltaHtml = renderDeltaBadgeHtml(curCost.totalUsd, prevCost?.totalUsd, {
+        mode: 'rel',
+        lowerIsBetter: true,
+        hasPrevData: Boolean(prevCost && prevCost.totalUsd > 0)
+      });
+      kpiCostSubHtml = `<span class="agy-hs-cost-inline" title="按本地自定义单价估算，仅供参考">估算 ${formatUsdCost(curCost.totalUsd)}</span>`;
+      costBannerHtml = renderCostEstimateBannerHtml(stats, s, costDeltaHtml);
+    }
+
+    const drillStats = activeDrilldown
+      ? aggregateGlobalStatsForRange(
+          activeDrilldown.startMs,
+          activeDrilldown.endMs,
+          getSummaryFilterOpts(false)
+        )
+      : null;
+
     bodyInnerHtml = `
       <div class="agy-hs-kpi-grid">
         <div class="agy-hs-kpi-card agy-hs-kpi-accent-purple">
@@ -276,6 +979,7 @@ function renderSummaryModalContent() {
           </div>
           <div class="agy-hs-kpi-sub">
             <span>精确: ${formatExactNumber(stats.totalTokens)} tok</span>
+            ${kpiCostSubHtml}
           </div>
           <div class="agy-hs-kpi-bar" title="蓝:缓读 / 青:未缓输入 / 琥珀:缓写 / 紫:输出">
             <div class="agy-hs-kpi-bar-seg" style="width:${inCacheReadPct.toFixed(1)}%;background:#3b82f6;"></div>
@@ -355,16 +1059,18 @@ function renderSummaryModalContent() {
         </div>
       </div>
 
-      ${showHeatmap ? renderHeatmapPanelHtml(stats) : ''}
-      ${renderTrendPanelHtml(stats, bounds)}
-      ${renderModelsPanelHtml(stats)}
-      ${renderInsightsPanelHtml(stats, summaryState.workspaceFilter || '')}
+      ${costBannerHtml}
+      ${showHeatmap ? renderHeatmapPanelHtml(stats, costOpts) : ''}
+      ${renderTrendPanelHtml(stats, bounds, costOpts)}
+      ${activeDrilldown && drillStats ? renderDrilldownPanelHtml(drillStats, activeDrilldown, costOpts) : ''}
+      ${renderModelsPanelHtml(stats, costOpts)}
+      ${renderInsightsPanelHtml(stats, summaryState.workspaceFilter || '', costOpts)}
     `;
   }
 
   const prevScrollTop = document.getElementById('agy-hs-m-body')?.scrollTop || 0;
   const subTitleHtml = isSettingsTab
-    ? '自定义功能组件显隐、实时配额预警与汇总默认视图 · 修改实时保存生效'
+    ? '自定义功能组件显隐、实时配额预警、本地费用估算与运行健康自检 · 修改实时保存生效'
     : `${escapeHtmlAttr(bounds.presetLabel)} · ${escapeHtmlAttr(formatRangeTimeCompact(bounds.startMs))} ~ ${escapeHtmlAttr(formatRangeTimeCompact(bounds.endMs))} · ${stats.activeSessionsCount} 个活跃会话 / ${stats.totalCalls} 次请求`;
 
   // 统一采用稳定清晰的两行头部布局（图二风格），消除切换时间区间时单/双行跳变，并清除设置页重复按钮
@@ -386,7 +1092,7 @@ function renderSummaryModalContent() {
             <div class="agy-hs-m-sub">${subTitleHtml}</div>
           </div>
         </div>
-        <button type="button" class="agy-hs-m-icon-btn icon-only agy-hs-m-close-btn" data-hs-action="close" title="关闭 (Esc)">
+        <button type="button" class="agy-hs-m-icon-btn icon-only agy-hs-m-close-btn" data-hs-action="close" aria-label="关闭汇总弹窗" title="关闭 (Esc)">
           ${ICONS.close}
         </button>
       </div>
@@ -402,10 +1108,16 @@ function renderSummaryModalContent() {
                   .join('')}
               </div>
               <div class="agy-hs-m-actions">
+                <button type="button" class="agy-hs-m-icon-btn" data-hs-action="export-csv" title="导出当前筛选统计为 CSV（UTF-8 BOM 兼容 Excel，已做防公式注入保护）">
+                  ${ICONS.download}<span>CSV</span>
+                </button>
+                <button type="button" class="agy-hs-m-icon-btn" data-hs-action="export-json" title="导出当前筛选完整汇总、趋势与会话明细 JSON">
+                  ${ICONS.download}<span>JSON</span>
+                </button>
                 <button type="button" class="agy-hs-m-icon-btn" data-hs-action="copy" title="复制当前区间 Markdown 用量报告">
                   ${summaryState.copySuccess ? ICONS.check : ICONS.copy}<span>${summaryState.copySuccess ? '已复制' : '复制报告'}</span>
                 </button>
-                <button type="button" class="agy-hs-m-icon-btn icon-only" data-hs-action="refresh" title="强制重新扫描并刷新统计">
+                <button type="button" class="agy-hs-m-icon-btn icon-only" data-hs-action="refresh" aria-label="强制重新扫描并刷新统计" title="强制重新扫描并刷新统计">
                   ${ICONS.refresh}
                 </button>
                 <button type="button" class="agy-hs-m-icon-btn" data-hs-action="toggle-settings" title="扩展功能与界面开关设置">
@@ -424,8 +1136,15 @@ function renderSummaryModalContent() {
   `;
 
   const newBodyEl = document.getElementById('agy-hs-m-body');
-  if (newBodyEl && prevScrollTop > 0) {
-    newBodyEl.scrollTop = prevScrollTop;
+  if (newBodyEl) {
+    if (prevScrollTop > 0) {
+      newBodyEl.scrollTop = prevScrollTop;
+    }
+    newBodyEl.addEventListener('scroll', () => {
+      if (summaryState.trendTooltipOpen) {
+        hideTrendTooltipImmediate();
+      }
+    }, { passive: true });
   }
   if (!isSettingsTab) {
     updateSummarySyncBadgeOnly();
@@ -449,6 +1168,7 @@ function applyCustomRangeFromInputs() {
   summaryState.customStartMs = Math.min(sMs, eMs);
   summaryState.customEndMs = Math.max(sMs, eMs);
   summaryState.selectedDayKey = null;
+  summaryState.drilldown = null;
   renderSummaryModalContent();
   triggerSummarySync(false);
 }
@@ -467,24 +1187,49 @@ function openSummaryModal(initialTab = 'dashboard') {
     summaryState.closeTimer = null;
   }
 
-  // 每次全新打开面板时对齐用户设置的默认统计周期（默认 24h）
-  if (!summaryState.open && initialTab !== 'settings') {
-    summaryState.preset = getSettings().defaultSummaryPreset || '24h';
+  // 每次全新打开面板时记录触发元素（用于关闭时还原焦点）并对齐用户设置的默认统计周期（默认 24h）
+  if (!summaryState.open) {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    summaryState.lastTriggerEl =
+      activeEl && activeEl !== document.body && activeEl !== document.documentElement
+        ? activeEl
+        : document.getElementById(TOP_BTN_ID) || null;
+    if (initialTab !== 'settings') {
+      summaryState.preset = getSettings().defaultSummaryPreset || '24h';
+      summaryState.drilldown = null;
+    }
   }
   summaryState.activeTab = initialTab === 'settings' ? 'settings' : 'dashboard';
 
   const backdrop = ensureSummaryModal();
+  const modal = document.getElementById(SUMMARY_MODAL_ID);
+  const tip = ensureTrendTooltipElement();
+  applyColorSchemeToRoot(backdrop);
+  applyColorSchemeToRoot(modal);
+  if (tip) applyColorSchemeToRoot(tip);
+
   summaryState.open = true;
   mountOrUpdateTopSummaryButton();
-  renderSummaryModalContent();
+  renderSummaryModalContent({ forceFullRebuild: true });
 
   backdrop.style.display = 'flex';
   backdrop.offsetHeight;
-  requestAnimationFrame(() => {
-    if (summaryState.open) {
+  if (summaryState.openRaf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(summaryState.openRaf);
+    summaryState.openRaf = null;
+  }
+  summaryState.openRaf = requestAnimationFrame(() => {
+    summaryState.openRaf = null;
+    if (summaryState.open && !appState.isDisposed) {
       backdrop.classList.add('agy-hs-modal-open');
     }
   });
+
+  // 打开模态窗后立即将键盘焦点移入对话框内部首个可聚焦控件（兜底聚焦模态容器）
+  if (modal) {
+    const focusables = getModalFocusableElements(modal);
+    focusElementSafely(focusables[0] || modal);
+  }
 
   if (summaryState.activeTab === 'dashboard') {
     triggerSummarySync(false);
@@ -493,20 +1238,34 @@ function openSummaryModal(initialTab = 'dashboard') {
 
 function closeSummaryModal() {
   const summaryState = appState.summaryState;
+  const wasOpen = !!summaryState.open;
   summaryState.open = false;
+  hideTrendTooltipImmediate();
   mountOrUpdateTopSummaryButton();
 
-  const backdrop = document.getElementById(SUMMARY_BACKDROP_ID);
-  if (!backdrop) return;
-  backdrop.classList.remove('agy-hs-modal-open');
+  if (summaryState.openRaf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(summaryState.openRaf);
+    summaryState.openRaf = null;
+  }
 
-  if (summaryState.closeTimer) clearTimeout(summaryState.closeTimer);
-  summaryState.closeTimer = setTimeout(() => {
-    summaryState.closeTimer = null;
-    if (!summaryState.open) {
-      backdrop.style.display = 'none';
-    }
-  }, 180);
+  const backdrop = document.getElementById(SUMMARY_BACKDROP_ID);
+  if (backdrop) {
+    backdrop.classList.remove('agy-hs-modal-open');
+    if (summaryState.closeTimer) clearTimeout(summaryState.closeTimer);
+    summaryState.closeTimer = setTimeout(() => {
+      summaryState.closeTimer = null;
+      if (!summaryState.open && !appState.isDisposed) {
+        backdrop.style.display = 'none';
+      }
+    }, 180);
+  }
+
+  // 关闭时将键盘焦点精确还原给打开模态窗前的触发元素
+  const triggerToRestore = summaryState.lastTriggerEl;
+  summaryState.lastTriggerEl = null;
+  if (wasOpen && triggerToRestore && triggerToRestore.isConnected) {
+    focusElementSafely(triggerToRestore);
+  }
 }
 
 function ensureSummaryModal() {
@@ -520,13 +1279,16 @@ function ensureSummaryModal() {
   backdrop.className = 'notranslate';
   backdrop.setAttribute('translate', 'no');
   backdrop.setAttribute('data-i18n-translated', 'skip');
+  applyColorSchemeToRoot(backdrop);
 
   const modal = document.createElement('div');
   modal.id = SUMMARY_MODAL_ID;
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
   modal.setAttribute('aria-label', 'Antigravity 全局 AI 用量汇总与设置');
+  modal.setAttribute('tabindex', '-1');
   modal.setAttribute('data-i18n-translated', 'skip');
+  applyColorSchemeToRoot(modal);
   backdrop.appendChild(modal);
 
   backdrop.addEventListener('click', (e) => {
@@ -580,6 +1342,7 @@ function ensureSummaryModal() {
         }
         summaryState.preset = nextPreset;
         summaryState.selectedDayKey = null;
+        summaryState.drilldown = null;
         renderSummaryModalContent();
         const bodyEl = document.getElementById('agy-hs-m-body');
         if (bodyEl) bodyEl.scrollTop = 0;
@@ -606,6 +1369,7 @@ function ensureSummaryModal() {
       }
       summaryState.customEndMs = now;
       summaryState.selectedDayKey = null;
+      summaryState.drilldown = null;
       renderSummaryModalContent();
       triggerSummarySync(false);
       return;
@@ -649,12 +1413,75 @@ function ensureSummaryModal() {
       return;
     }
 
+    const clearDrillBtn = e.target.closest?.('[data-hs-clear-drilldown]');
+    if (clearDrillBtn) {
+      summaryState.drilldown = null;
+      renderSummaryModalContent();
+      return;
+    }
+
+    // 3. 高消耗会话榜 / 下钻会话行操作：复制会话 ID/标题 与 跳转会话
+    const copyConvBtn = e.target.closest?.('[data-hs-copy-conv-id]');
+    if (copyConvBtn) {
+      const cid = copyConvBtn.getAttribute('data-hs-copy-conv-id') || '';
+      const ctitle = copyConvBtn.getAttribute('data-hs-copy-conv-title') || '';
+      copyConversationInfo(cid, ctitle, copyConvBtn);
+      return;
+    }
+
+    const jumpConvBtn = e.target.closest?.('[data-hs-jump-conv]');
+    if (jumpConvBtn) {
+      const cid = jumpConvBtn.getAttribute('data-hs-jump-conv') || '';
+      navigateToConversation(cid);
+      return;
+    }
+
+    // 4. 点击趋势柱子下钻（再次点击同柱取消）
+    const trendBarBtn = e.target.closest?.('[data-hs-trend-idx]');
+    if (trendBarBtn) {
+      const idx = Number(trendBarBtn.getAttribute('data-hs-trend-idx'));
+      const cached = Array.isArray(summaryState.trendBucketsCache)
+        ? summaryState.trendBucketsCache[idx]
+        : null;
+      const kind = trendBarBtn.getAttribute('data-hs-drill-kind') || (summaryState.trendUseHourly ? 'hour' : 'day');
+      const key =
+        trendBarBtn.getAttribute('data-hs-drill-key') ||
+        (cached ? (kind === 'hour' ? String(cached.hourEpoch) : cached.dayKey) : '');
+      const startMs = Number(trendBarBtn.getAttribute('data-hs-drill-start')) || cached?.startMs || 0;
+      const endMs = Number(trendBarBtn.getAttribute('data-hs-drill-end')) || cached?.endMs || 0;
+      const label =
+        trendBarBtn.getAttribute('data-hs-drill-label') ||
+        (cached ? (kind === 'hour' ? cached.fullLabel : cached.dayKey) : key);
+      if (key && endMs >= startMs && startMs > 0) {
+        toggleDrilldown({ kind, key, label, startMs, endMs, source: 'trend' });
+        hideTrendTooltipImmediate();
+        renderSummaryModalContent();
+      }
+      return;
+    }
+
+    // 5. 点击热力图日期格下钻当日会话明细（再次点击同日取消）
     const dayCell = e.target.closest?.('[data-hs-day-key]');
     if (dayCell) {
       const dayKey = dayCell.getAttribute('data-hs-day-key');
       if (dayKey) {
         summaryState.selectedDayKey = dayKey;
-        updateHeatmapInspectorInPlace(dayKey);
+        const bounds = getActiveRangeBounds();
+        const dayBounds = resolveDayDrillBounds(
+          dayKey,
+          bounds,
+          dayCell.getAttribute('data-hs-drill-start'),
+          dayCell.getAttribute('data-hs-drill-end')
+        );
+        toggleDrilldown({
+          kind: 'day',
+          key: dayKey,
+          label: dayKey,
+          startMs: dayBounds.startMs,
+          endMs: dayBounds.endMs,
+          source: 'heatmap'
+        });
+        renderSummaryModalContent();
       }
       return;
     }
@@ -666,9 +1493,11 @@ function ensureSummaryModal() {
       closeSummaryModal();
     } else if (action === 'toggle-settings') {
       summaryState.activeTab = summaryState.activeTab === 'settings' ? 'dashboard' : 'settings';
-      renderSummaryModalContent();
+      renderSummaryModalContent({ forceFullRebuild: true });
       const bodyEl = document.getElementById('agy-hs-m-body');
       if (bodyEl) bodyEl.scrollTop = 0;
+      const focusables = getModalFocusableElements(modal);
+      focusElementSafely(focusables[0] || modal);
       if (summaryState.activeTab === 'dashboard') {
         const shouldForce = !!summaryState.forceNextSync;
         summaryState.forceNextSync = false;
@@ -678,19 +1507,34 @@ function ensureSummaryModal() {
       triggerSummarySync(true);
     } else if (action === 'copy') {
       copySummaryMarkdown();
+    } else if (action === 'export-csv') {
+      exportSummaryData('csv');
+    } else if (action === 'export-json') {
+      exportSummaryData('json');
+    } else if (action === 'refresh-health') {
+      updateHealthCardInPlace();
+    } else if (action === 'copy-health') {
+      copyHealthDiagnosticsSummary();
     } else if (action === 'apply-custom') {
       applyCustomRangeFromInputs();
     } else if (action === 'clear-cache') {
       clearGlobalIndexCache();
       summaryState.lastSyncedAt = 0;
       summaryState.totalDiscovered = 0;
+      summaryState.drilldown = null;
       summaryState.forceNextSync = true;
       renderSummaryModalContent();
       const clearBtn = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="clear-cache"]`);
       if (clearBtn) {
         clearBtn.textContent = '✓ 已清空，返回看板重建';
         clearBtn.disabled = true;
-        setTimeout(() => {
+        if (summaryState.clearCacheTimer) {
+          clearTimeout(summaryState.clearCacheTimer);
+          summaryState.clearCacheTimer = null;
+        }
+        summaryState.clearCacheTimer = setTimeout(() => {
+          summaryState.clearCacheTimer = null;
+          if (appState.isDisposed) return;
           if (clearBtn.isConnected) {
             clearBtn.textContent = '重建统计缓存';
             clearBtn.disabled = false;
@@ -699,56 +1543,85 @@ function ensureSummaryModal() {
       }
     } else if (action === 'reset-settings') {
       summaryState.preset = '24h';
+      summaryState.drilldown = null;
       resetSettings();
     }
   });
 
+  // 设置页本地自定义单价输入监听（就地更新配置且绝不重建 DOM 丢焦点）
+  modal.addEventListener('input', (e) => {
+    const rateInput = e.target?.closest?.('[data-hs-cost-rate]');
+    if (!rateInput) return;
+    const rateKey = rateInput.getAttribute('data-hs-cost-rate');
+    if (!rateKey) return;
+    const rawStr = String(rateInput.value ?? '').trim();
+    if (!rawStr || rawStr.endsWith('.') || rawStr === '-') return;
+    const parsed = Number(rawStr);
+    if (
+      !Number.isFinite(parsed) ||
+      parsed < MIN_COST_RATE_PER_MILLION ||
+      parsed > MAX_COST_RATE_PER_MILLION
+    ) {
+      return;
+    }
+    const cur = getSettings();
+    const safeVal = sanitizeCostRate(parsed, cur.costRates?.[rateKey] ?? 0);
+    updateSettings({ costRates: { [rateKey]: safeVal } });
+  });
+
+  modal.addEventListener('change', (e) => {
+    const rateInput = e.target?.closest?.('[data-hs-cost-rate]');
+    if (!rateInput) return;
+    const rateKey = rateInput.getAttribute('data-hs-cost-rate');
+    if (!rateKey) return;
+    const cur = getSettings();
+    const fallback = cur.costRates?.[rateKey] ?? 0;
+    const safeVal = sanitizeCostRate(rateInput.value, fallback);
+    updateSettings({ costRates: { [rateKey]: safeVal } });
+    rateInput.value = String(safeVal);
+  });
+
   modal.addEventListener('mouseover', (e) => {
-    const trendMetricBtn = e.target.closest?.('[data-hs-trend-metric]');
-    if (trendMetricBtn) {
-      const m = trendMetricBtn.getAttribute('data-hs-trend-metric');
-      if ((m === 'tokens' || m === 'calls' || m === 'cache') && summaryState.trendMetric !== m) {
-        summaryState.trendMetric = m;
-        renderSummaryModalContent();
-      }
+    const trendBar = e.target?.closest?.('[data-hs-trend-idx]');
+    if (trendBar) {
+      showTrendTooltipForBar(trendBar);
       return;
     }
-
-    const acctFilterBtn = e.target.closest?.('[data-hs-account-filter]');
-    if (acctFilterBtn) {
-      const nextAcct = acctFilterBtn.getAttribute('data-hs-account-filter') || '';
-      if (summaryState.accountFilterId !== nextAcct) {
-        summaryState.accountFilterId = nextAcct;
-        summaryState.selectedDayKey = null;
-        renderSummaryModalContent();
-      }
-      return;
-    }
-
-    const wsFilterBtn = e.target.closest?.('[data-hs-workspace-filter]');
-    if (wsFilterBtn) {
-      const targetWs = wsFilterBtn.getAttribute('data-hs-workspace-filter') || '';
-      summaryState.workspaceFilter = summaryState.workspaceFilter === targetWs ? '' : targetWs;
-      summaryState.selectedDayKey = null;
-      renderSummaryModalContent();
-      return;
-    }
-
-    const clearWsBtn = e.target.closest?.('[data-hs-clear-workspace]');
-    if (clearWsBtn) {
-      summaryState.workspaceFilter = '';
-      summaryState.selectedDayKey = null;
-      renderSummaryModalContent();
-      return;
-    }
-
-    const dayCell = e.target.closest?.('[data-hs-day-key]');
+    const dayCell = e.target?.closest?.('[data-hs-day-key]');
     if (!dayCell) return;
     const dayKey = dayCell.getAttribute('data-hs-day-key');
     if (dayKey && dayKey !== summaryState.selectedDayKey) {
       summaryState.selectedDayKey = dayKey;
       updateHeatmapInspectorInPlace(dayKey);
     }
+  });
+
+  modal.addEventListener('mouseout', (e) => {
+    const fromBar = e.target?.closest?.('[data-hs-trend-idx]');
+    if (!fromBar) return;
+    const nextEl = e.relatedTarget;
+    if (nextEl?.closest?.('[data-hs-trend-idx]') || nextEl?.closest?.(`#${TREND_TOOLTIP_ID}`)) {
+      return;
+    }
+    scheduleHideTrendTooltip(110);
+  });
+
+  modal.addEventListener('focusin', (e) => {
+    const trendBar = e.target?.closest?.('[data-hs-trend-idx]');
+    if (trendBar) {
+      showTrendTooltipForBar(trendBar);
+    }
+  });
+
+  modal.addEventListener('focusout', (e) => {
+    if (!summaryState.trendTooltipOpen) return;
+    const fromBar = e.target?.closest?.('[data-hs-trend-idx]');
+    if (!fromBar) return;
+    const nextEl = e.relatedTarget;
+    if (nextEl?.closest?.('[data-hs-trend-idx]') || nextEl?.closest?.(`#${TREND_TOOLTIP_ID}`)) {
+      return;
+    }
+    hideTrendTooltipImmediate();
   });
 
   modal.addEventListener('keydown', (e) => {
@@ -759,16 +1632,47 @@ function ensureSummaryModal() {
   });
 
   document.body.appendChild(backdrop);
+  ensureTrendTooltipElement();
   return backdrop;
 }
 
-/** 全局快捷键（Esc 关闭；Alt+Shift+S 随时唤出汇总与设置窗口） */
+/** 全局快捷键与模态窗键盘焦点陷阱（Esc 优先关闭趋势 Tooltip，再关闭模态窗；Tab/Shift+Tab 循环锁定在模态窗内；Alt+Shift+S 随时唤出） */
 const onSummaryKeyDown = (e) => {
-  if (e.key === 'Escape' && appState.summaryState.open) {
-    e.preventDefault();
-    e.stopPropagation();
-    closeSummaryModal();
-    return;
+  if (appState.summaryState.open) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (appState.summaryState.trendTooltipOpen) {
+        hideTrendTooltipImmediate();
+        return;
+      }
+      closeSummaryModal();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const modal = document.getElementById(SUMMARY_MODAL_ID);
+      if (modal) {
+        const focusables = getModalFocusableElements(modal);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          focusElementSafely(modal);
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        if (e.shiftKey) {
+          if (!active || !modal.contains(active) || active === first) {
+            e.preventDefault();
+            focusElementSafely(last);
+          }
+        } else if (!active || !modal.contains(active) || active === last) {
+          e.preventDefault();
+          focusElementSafely(first);
+        }
+      }
+      return;
+    }
   }
   if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyS' || e.key === 'S' || e.key === 's')) {
     e.preventDefault();
@@ -784,7 +1688,19 @@ const onSummaryKeyDown = (e) => {
 module.exports = {
   SUMMARY_BACKDROP_ID,
   SUMMARY_MODAL_ID,
+  TREND_TOOLTIP_ID,
+  getModalFocusableElements,
+  syncSettingsViewInPlace,
+  updateHealthCardInPlace,
   ensureSummaryModal,
+  ensureTrendTooltipElement,
+  showTrendTooltipForBar,
+  hideTrendTooltipImmediate,
+  toggleDrilldown,
+  navigateToConversation,
+  copyConversationInfo,
+  exportSummaryData,
+  copyHealthDiagnosticsSummary,
   applyCustomRangeFromInputs,
   openSummaryModal,
   closeSummaryModal,

@@ -106,17 +106,31 @@ function triggerSync(cascadeId, delayMs = 120, options = {}) {
   pendingTimers.set(targetId, { timerId, dueAt });
 }
 
-/** 当窗口从后台重新切回前台可见态时，合并唤醒全部挂起及当前可见分屏的同步任务 */
+/** 当窗口从后台重新切回前台可见态时，仅唤醒仍处于当前可见分屏/活跃会话集合中的挂起与可见会话，不无差别唤醒已离开的旧会话 */
 function flushDeferredSyncOnVisible() {
   if (appState.isDisposed || isDocumentHidden()) return;
-  const toSync = new Set(deferredHiddenIds);
-  deferredHiddenIds.clear();
 
+  const activeNow = new Set();
   for (const cid of appState.visibleCascadeIds) {
-    if (cid) toSync.add(cid);
+    if (cid) activeNow.add(cid);
   }
   const urlCid = detectCascadeIdFromUrl();
-  if (urlCid) toSync.add(urlCid);
+  if (urlCid) activeNow.add(urlCid);
+  if (activeNow.size === 0 && appState.activeCascadeId) {
+    activeNow.add(appState.activeCascadeId);
+  }
+
+  const toSync = new Set();
+  for (const cid of deferredHiddenIds) {
+    if (cid && activeNow.has(cid)) {
+      toSync.add(cid);
+    }
+  }
+  deferredHiddenIds.clear();
+
+  for (const cid of activeNow) {
+    toSync.add(cid);
+  }
 
   let stagger = 20;
   for (const cid of toSync) {

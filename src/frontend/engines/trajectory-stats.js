@@ -22,6 +22,26 @@ const TERMINAL_STEP_STATUSES = new Set([
 
 const stepParsedCache = new WeakMap();
 
+const PREFIX_CACHE_MIN_STEPS = 16;
+const STEP_TAIL_RESERVE = 6;
+const GM_TAIL_RESERVE = 2;
+const REBASE_TAIL_STEP_THRESHOLD = 20;
+const REBASE_TAIL_GM_THRESHOLD = 10;
+
+let trajectoryPrefixCache = new WeakMap();
+const prefixCacheMetrics = { hits: 0, misses: 0, rebases: 0 };
+
+function getTrajectoryPrefixCacheStats() {
+  return { ...prefixCacheMetrics };
+}
+
+function clearTrajectoryPrefixCache() {
+  trajectoryPrefixCache = new WeakMap();
+  prefixCacheMetrics.hits = 0;
+  prefixCacheMetrics.misses = 0;
+  prefixCacheMetrics.rebases = 0;
+}
+
 function clampPercent(val) {
   const n = Number(val);
   if (!Number.isFinite(n)) return 0;
@@ -160,49 +180,93 @@ function getCachedPostCpStepTokens(step) {
   return tok;
 }
 
-/** 递归解析官方 tokenBreakdown 树（每次调用全新计数，杜绝旧值残留与父子重复累加，未知类型归入 other） */
+function classifyTokenBreakdownCategory(typeStr) {
+  if (!typeStr) return '';
+  if (typeStr.includes('TOOL') || typeStr.includes('FUNCTION') || typeStr.includes('MCP')) {
+    return 'tools';
+  }
+  if (
+    typeStr.includes('SYSTEM') ||
+    typeStr.includes('INSTRUCTION') ||
+    typeStr.includes('RULE') ||
+    typeStr.includes('SKILL') ||
+    (typeStr.includes('PROMPT') &&
+      !typeStr.includes('USER') &&
+      !typeStr.includes('CHAT') &&
+      !typeStr.includes('BREAKDOWN') &&
+      !typeStr.includes('ROOT') &&
+      !typeStr.includes('TOTAL'))
+  ) {
+    return 'system';
+  }
+  if (
+    typeStr.includes('CHAT') ||
+    typeStr.includes('MESSAGE') ||
+    typeStr.includes('CONVERSATION') ||
+    typeStr.includes('HISTORY') ||
+    typeStr.includes('USER') ||
+    typeStr.includes('ASSISTANT') ||
+    typeStr.includes('TURN')
+  ) {
+    return 'messages';
+  }
+  return '';
+}
+
+/** 递归解析官方 tokenBreakdown 树（每次调用全新计数，杜绝旧值残留与父子重复累加，支持 0-token 容器父节点递归与类别继承） */
 function parseTokenBreakdownTree(breakdownNode) {
   const acc = { system: 0, tools: 0, messages: 0, other: 0, total: 0 };
   if (!breakdownNode || typeof breakdownNode !== 'object') return acc;
 
-  const visitChildren = (children) => {
+  const addToCategory = (cat, amount) => {
+    if (amount <= 0) return;
+    if (cat === 'system' || cat === 'tools' || cat === 'messages') {
+      acc[cat] += amount;
+    } else {
+      acc.other += amount;
+    }
+  };
+
+  const visitChildren = (children, inheritedCat = '') => {
+    let subtreeAdded = 0;
     for (let i = 0; i < children.length; i++) {
       const ch = children[i];
       if (!ch || typeof ch !== 'object') continue;
       const subChildren = Array.isArray(ch.children) && ch.children.length > 0 ? ch.children : null;
       const typeStr = String(ch.type || ch.name || ch.category || '').toUpperCase();
       const n = Math.max(0, Number(ch.numTokens ?? ch.tokens ?? ch.tokenCount ?? 0) || 0);
+      const ownCat = classifyTokenBreakdownCategory(typeStr);
+      const effectiveCat = ownCat || inheritedCat;
 
-      if (typeStr.includes('TOOL') || typeStr.includes('FUNCTION') || typeStr.includes('MCP')) {
-        acc.tools += n;
-      } else if (
-        typeStr.includes('SYSTEM') ||
-        typeStr.includes('INSTRUCTION') ||
-        typeStr.includes('RULE') ||
-        typeStr.includes('SKILL') ||
-        (typeStr.includes('PROMPT') && !typeStr.includes('USER') && !typeStr.includes('CHAT'))
-      ) {
-        acc.system += n;
-      } else if (
-        typeStr.includes('CHAT') ||
-        typeStr.includes('MESSAGE') ||
-        typeStr.includes('CONVERSATION') ||
-        typeStr.includes('HISTORY') ||
-        typeStr.includes('USER') ||
-        typeStr.includes('ASSISTANT') ||
-        typeStr.includes('TURN')
-      ) {
-        acc.messages += n;
+      // 自身 numTokens === 0 但包含子节点的父容器节点必须递归下钻，不可按 0 直接跳过
+      if (n === 0 && subChildren) {
+        subtreeAdded += visitChildren(subChildren, effectiveCat);
+        continue;
+      }
+
+      if (ownCat) {
+        // 明确分类且自身带非零 Token 的节点直接计入，不再下钻子节点避免父子重复累加
+        addToCategory(ownCat, n);
+        subtreeAdded += n;
       } else if (subChildren) {
-        visitChildren(subChildren);
+        // 未明确分类的汇总容器节点优先按子节点细分累计；若子节点全为 0 则回退自身数值
+        const childAdded = visitChildren(subChildren, inheritedCat);
+        if (childAdded > 0) {
+          subtreeAdded += childAdded;
+        } else if (n > 0) {
+          addToCategory(inheritedCat || 'other', n);
+          subtreeAdded += n;
+        }
       } else if (n > 0) {
-        acc.other += n;
+        addToCategory(inheritedCat || 'other', n);
+        subtreeAdded += n;
       }
     }
+    return subtreeAdded;
   };
 
   if (Array.isArray(breakdownNode.children) && breakdownNode.children.length > 0) {
-    visitChildren(breakdownNode.children);
+    visitChildren(breakdownNode.children, '');
   }
   acc.total = acc.system + acc.tools + acc.messages + acc.other;
   return acc;
@@ -285,23 +349,33 @@ function findTurnForStep(turns, turnByExecId, stepIdx, executionId) {
   return turns[turns.length - 1];
 }
 
-function mergeAndSumIntervalsSec(intervals) {
-  if (intervals.length === 0) return 0;
+function mergeIntervals(intervals) {
+  if (!intervals || intervals.length === 0) return [];
   const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
-  let totalMs = 0;
-  let [curStart, curEnd] = sorted[0];
+  const merged = [[sorted[0][0], sorted[0][1]]];
   for (let i = 1; i < sorted.length; i++) {
-    const [nextStart, nextEnd] = sorted[i];
-    if (nextStart <= curEnd) {
-      if (nextEnd > curEnd) curEnd = nextEnd;
+    const cur = merged[merged.length - 1];
+    const next = sorted[i];
+    if (next[0] <= cur[1]) {
+      if (next[1] > cur[1]) cur[1] = next[1];
     } else {
-      totalMs += curEnd - curStart;
-      curStart = nextStart;
-      curEnd = nextEnd;
+      merged.push([next[0], next[1]]);
     }
   }
-  totalMs += curEnd - curStart;
+  return merged;
+}
+
+function sumMergedIntervalsSec(merged) {
+  let totalMs = 0;
+  for (let i = 0; i < merged.length; i++) {
+    totalMs += merged[i][1] - merged[i][0];
+  }
   return totalMs / 1000;
+}
+
+function mergeAndSumIntervalsSec(intervals) {
+  if (!intervals || intervals.length === 0) return 0;
+  return sumMergedIntervalsSec(mergeIntervals(intervals));
 }
 
 function createTurnRecord(turnIndex, startStepIndex, execId, step, userTextLen) {
@@ -344,23 +418,246 @@ function createTurnRecord(turnIndex, startStepIndex, execId, step, userTextLen) 
   };
 }
 
-function computeTrajectoryStats(steps = [], generatorMetadata = []) {
-  // 4.1 识别所有用户提问轮次 (Turns) 与 Checkpoint 压缩节点
-  const turns = [];
-  const turnByExecId = new Map();
-  let currentTurn = null;
-  let latestCheckpointStep = null;
-  let latestCheckpointStepIdx = -1;
-  const checkpointStepIndices = [];
-  let compactionCount = 0;
+function isStepImmutableForPrefix(step) {
+  if (!step || typeof step !== 'object') return true;
+  const st = step.status || '';
+  if (st) return TERMINAL_STEP_STATUSES.has(st);
+  return true;
+}
 
-  for (let idx = 0; idx < steps.length; idx++) {
+function createEmptyEngineState() {
+  return {
+    turns: [],
+    turnByExecId: new Map(), // execId -> turnIndex
+    latestCheckpointStep: null,
+    latestCheckpointStepIdx: -1,
+    checkpointStepIndices: [],
+    compactionCount: 0,
+    modelUsageStepIndices: [],
+    mergedToolIntervals: [],
+    turnMergedToolIntervals: new Map(), // turnIndex -> merged intervals
+    toolBreakdownMap: new Map(),
+    totalToolCalls: 0,
+    totalToolErrors: 0,
+    totalUncachedInput: 0,
+    totalCacheRead: 0,
+    totalCacheCreation: 0,
+    totalOutput: 0,
+    totalThinkingTokens: 0,
+    totalModelDurationSec: 0,
+    totalStreamingDurationSec: 0,
+    totalStreamingOutputTokens: 0,
+    ttftSumSec: 0,
+    ttftCount: 0,
+    ttftSamples: [],
+    validCallCount: 0,
+    failedCalls: 0,
+    failedDurationSec: 0,
+    firstContextMeta: null,
+    latestContextMeta: null,
+    latestContextStepIdx: -1,
+    latestContextOrderIdx: -1,
+    latestExactBreakdown: null,
+    latestExactBreakdownStepIdx: -1,
+    firstActualPromptTokens: 0,
+    latestActualPromptTokens: 0,
+    latestActualStepIdx: -1,
+    latestActualOrderIdx: -1,
+    latestCallOutputTokens: 0,
+    latestCallThinkingTokens: 0,
+    latestCallRawEnum: '',
+    peakContextTokens: 0,
+    rawContextHistory: [],
+    latestModelDisplay: '',
+    latestResponseModel: '',
+    latestThinkingLevel: '',
+    latestProvider: 'google-gemini',
+    prevPromptTokens: 0,
+    modelMap: new Map(),
+    enumFallbackMap: new Map(),
+    prefixEnumDeps: new Map(),
+    prefixSetEnums: new Set(),
+    unresolvedPrefixExecIds: new Set(),
+    requestSteps: [],
+    coveredMessageIds: new Set(),
+    coveredStepIndices: new Set()
+  };
+}
+
+function cloneEngineState(src) {
+  const turns = src.turns.map((t) => ({
+    ...t,
+    modelVariants: t.modelVariants.slice()
+  }));
+  const turnMergedToolIntervals = new Map();
+  for (const [k, list] of src.turnMergedToolIntervals.entries()) {
+    turnMergedToolIntervals.set(k, list.slice());
+  }
+  const toolBreakdownMap = new Map();
+  for (const [k, v] of src.toolBreakdownMap.entries()) {
+    toolBreakdownMap.set(k, { ...v });
+  }
+  const modelMap = new Map();
+  for (const [k, v] of src.modelMap.entries()) {
+    modelMap.set(k, { ...v });
+  }
+  const enumFallbackMap = new Map();
+  for (const [k, v] of src.enumFallbackMap.entries()) {
+    enumFallbackMap.set(k, { ...v });
+  }
+  const prefixEnumDeps = new Map();
+  for (const [k, v] of src.prefixEnumDeps.entries()) {
+    prefixEnumDeps.set(k, v ? { ...v } : null);
+  }
+  return {
+    turns,
+    turnByExecId: new Map(src.turnByExecId),
+    latestCheckpointStep: src.latestCheckpointStep,
+    latestCheckpointStepIdx: src.latestCheckpointStepIdx,
+    checkpointStepIndices: src.checkpointStepIndices.slice(),
+    compactionCount: src.compactionCount,
+    modelUsageStepIndices: src.modelUsageStepIndices.slice(),
+    mergedToolIntervals: src.mergedToolIntervals.slice(),
+    turnMergedToolIntervals,
+    toolBreakdownMap,
+    totalToolCalls: src.totalToolCalls,
+    totalToolErrors: src.totalToolErrors,
+    totalUncachedInput: src.totalUncachedInput,
+    totalCacheRead: src.totalCacheRead,
+    totalCacheCreation: src.totalCacheCreation,
+    totalOutput: src.totalOutput,
+    totalThinkingTokens: src.totalThinkingTokens,
+    totalModelDurationSec: src.totalModelDurationSec,
+    totalStreamingDurationSec: src.totalStreamingDurationSec,
+    totalStreamingOutputTokens: src.totalStreamingOutputTokens,
+    ttftSumSec: src.ttftSumSec,
+    ttftCount: src.ttftCount,
+    ttftSamples: src.ttftSamples.slice(),
+    validCallCount: src.validCallCount,
+    failedCalls: src.failedCalls,
+    failedDurationSec: src.failedDurationSec,
+    firstContextMeta: src.firstContextMeta,
+    latestContextMeta: src.latestContextMeta,
+    latestContextStepIdx: src.latestContextStepIdx,
+    latestContextOrderIdx: src.latestContextOrderIdx,
+    latestExactBreakdown: src.latestExactBreakdown,
+    latestExactBreakdownStepIdx: src.latestExactBreakdownStepIdx,
+    firstActualPromptTokens: src.firstActualPromptTokens,
+    latestActualPromptTokens: src.latestActualPromptTokens,
+    latestActualStepIdx: src.latestActualStepIdx,
+    latestActualOrderIdx: src.latestActualOrderIdx,
+    latestCallOutputTokens: src.latestCallOutputTokens,
+    latestCallThinkingTokens: src.latestCallThinkingTokens,
+    latestCallRawEnum: src.latestCallRawEnum,
+    peakContextTokens: src.peakContextTokens,
+    rawContextHistory: src.rawContextHistory.slice(),
+    latestModelDisplay: src.latestModelDisplay,
+    latestResponseModel: src.latestResponseModel,
+    latestThinkingLevel: src.latestThinkingLevel,
+    latestProvider: src.latestProvider,
+    prevPromptTokens: src.prevPromptTokens,
+    modelMap,
+    enumFallbackMap,
+    prefixEnumDeps,
+    prefixSetEnums: new Set(src.prefixSetEnums),
+    unresolvedPrefixExecIds: new Set(src.unresolvedPrefixExecIds),
+    requestSteps: src.requestSteps.slice(),
+    coveredMessageIds: new Set(src.coveredMessageIds),
+    coveredStepIndices: new Set(src.coveredStepIndices)
+  };
+}
+
+function findTurnInState(state, stepIdx, executionId) {
+  if (state.turns.length === 0) return null;
+  if (executionId) {
+    const idx = state.turnByExecId.get(executionId);
+    if (idx !== undefined && idx >= 0 && idx < state.turns.length) {
+      return state.turns[idx];
+    }
+  }
+  return findTurnForStep(state.turns, null, stepIdx, null);
+}
+
+function recordModelUsageInState(state, params) {
+  const {
+    exactModel,
+    thinkingLevel,
+    provider,
+    inTok,
+    cacheReadTok,
+    cacheCreateTok,
+    outTok,
+    thinkingTok,
+    durSec,
+    ttftSec = 0,
+    streamSec = 0
+  } = params;
+  const thinkingKey = (thinkingLevel || 'default').toLowerCase();
+  const key = `${provider}::${exactModel}::${thinkingKey}`;
+  let entry = state.modelMap.get(key);
+  if (!entry) {
+    entry = {
+      key,
+      exactModel,
+      responseModel: exactModel,
+      thinkingLevel: thinkingLevel || '',
+      provider,
+      callCount: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      totalTokens: 0,
+      durationSec: 0,
+      ttftSumSec: 0,
+      ttftCount: 0,
+      streamDurSec: 0,
+      streamOutTok: 0,
+      cacheHitRate: 0,
+      avgTtftSec: 0,
+      avgTps: 0,
+      tpsIsEndToEnd: false,
+      sharePercent: 0
+    };
+    state.modelMap.set(key, entry);
+  }
+  entry.callCount++;
+  entry.uncachedInputTokens += inTok;
+  entry.cacheReadTokens += cacheReadTok;
+  entry.cacheCreationTokens += cacheCreateTok;
+  entry.outputTokens += outTok;
+  entry.thinkingTokens += thinkingTok || 0;
+  entry.totalTokens += inTok + cacheReadTok + cacheCreateTok + outTok;
+  entry.durationSec += durSec;
+  if (ttftSec > 0) {
+    entry.ttftSumSec += ttftSec;
+    entry.ttftCount++;
+  }
+  if (streamSec > 0 && outTok > 0) {
+    entry.streamDurSec += streamSec;
+    entry.streamOutTok += outTok;
+  }
+  if (!entry.thinkingLevel && thinkingLevel) {
+    entry.thinkingLevel = thinkingLevel;
+  }
+}
+
+/** 处理 steps[startIdx .. endIdx - 1] 的 4.1 轮次/压缩识别与 4.2 工具耗时统计 */
+function processStepsRangeIntoState(state, steps, startIdx, endIdx, trackPrefixDeps = false) {
+  if (startIdx >= endIdx) return;
+
+  let currentTurn = state.turns.length > 0 ? state.turns[state.turns.length - 1] : null;
+  for (let idx = startIdx; idx < endIdx; idx++) {
     const step = steps[idx];
     if (step?.type === 'CORTEX_STEP_TYPE_CHECKPOINT' || step?.checkpoint) {
-      latestCheckpointStep = step;
-      latestCheckpointStepIdx = idx;
-      checkpointStepIndices.push(idx);
-      compactionCount++;
+      state.latestCheckpointStep = step;
+      state.latestCheckpointStepIdx = idx;
+      state.checkpointStepIndices.push(idx);
+      state.compactionCount++;
+    }
+    if (step?.metadata?.modelUsage) {
+      state.modelUsageStepIndices.push(idx);
     }
 
     const isUserInput =
@@ -371,22 +668,26 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     if (isUserInput) {
       const userTextLen = getCachedUserInputLen(step);
       const execId = step?.metadata?.executionId || '';
-      currentTurn = createTurnRecord(turns.length, idx, execId, step, userTextLen);
-      turns.push(currentTurn);
-      if (execId && !turnByExecId.has(execId)) turnByExecId.set(execId, currentTurn);
+      currentTurn = createTurnRecord(state.turns.length, idx, execId, step, userTextLen);
+      state.turns.push(currentTurn);
+      if (execId && !state.turnByExecId.has(execId)) {
+        state.turnByExecId.set(execId, currentTurn.turnIndex);
+      }
     } else if (!currentTurn) {
       const execId = step?.metadata?.executionId || '';
       currentTurn = createTurnRecord(0, 0, execId, step, 0);
-      turns.push(currentTurn);
-      if (execId && !turnByExecId.has(execId)) turnByExecId.set(execId, currentTurn);
+      state.turns.push(currentTurn);
+      if (execId && !state.turnByExecId.has(execId)) {
+        state.turnByExecId.set(execId, currentTurn.turnIndex);
+      }
     }
 
     currentTurn.endStepIndex = idx;
     currentTurn.stepCount++;
     if (!currentTurn.executionId && step?.metadata?.executionId) {
       currentTurn.executionId = step.metadata.executionId;
-      if (!turnByExecId.has(currentTurn.executionId)) {
-        turnByExecId.set(currentTurn.executionId, currentTurn);
+      if (!state.turnByExecId.has(currentTurn.executionId)) {
+        state.turnByExecId.set(currentTurn.executionId, currentTurn.turnIndex);
       }
     }
     const stepTime =
@@ -398,101 +699,67 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     }
   }
 
-  // 4.2 计算工具调用耗时（全局与各轮次分别合并重叠并发区间）与按工具名分布 Top
-  const toolIntervals = [];
-  const turnToolIntervals = new Map();
-  const toolBreakdownMap = new Map();
-  let totalToolCalls = 0;
-  let totalToolErrors = 0;
+  const newToolIntervals = [];
+  const newTurnToolIntervals = new Map();
 
-  for (let idx = 0; idx < steps.length; idx++) {
+  for (let idx = startIdx; idx < endIdx; idx++) {
     const step = steps[idx];
     const ti = getCachedToolInterval(step);
     if (!ti) continue;
-    totalToolCalls++;
-    if (ti.isError) totalToolErrors++;
-    toolIntervals.push([ti.startMs, ti.endMs]);
+    state.totalToolCalls++;
+    if (ti.isError) state.totalToolErrors++;
+    newToolIntervals.push([ti.startMs, ti.endMs]);
 
-    let tb = toolBreakdownMap.get(ti.toolName);
+    let tb = state.toolBreakdownMap.get(ti.toolName);
     if (!tb) {
       tb = { toolName: ti.toolName, calls: 0, errorCount: 0, durationSec: 0 };
-      toolBreakdownMap.set(ti.toolName, tb);
+      state.toolBreakdownMap.set(ti.toolName, tb);
     }
     tb.calls++;
     if (ti.isError) tb.errorCount++;
     tb.durationSec += ti.durSec;
 
-    const turn = findTurnForStep(turns, turnByExecId, idx, step.metadata?.executionId);
+    const toolExecId = step.metadata?.executionId;
+    if (trackPrefixDeps && toolExecId && !state.turnByExecId.has(toolExecId)) {
+      state.unresolvedPrefixExecIds.add(toolExecId);
+    }
+    const turn = findTurnInState(state, idx, toolExecId);
     if (turn) {
       turn.toolStepCount++;
       if (ti.isError) turn.toolErrorCount++;
-      let list = turnToolIntervals.get(turn);
+      let list = newTurnToolIntervals.get(turn.turnIndex);
       if (!list) {
         list = [];
-        turnToolIntervals.set(turn, list);
+        newTurnToolIntervals.set(turn.turnIndex, list);
       }
       list.push([ti.startMs, ti.endMs]);
     }
   }
 
-  const totalToolDurationSec = mergeAndSumIntervalsSec(toolIntervals);
-  for (const [turn, intervals] of turnToolIntervals.entries()) {
-    turn.toolDurationSec = mergeAndSumIntervalsSec(intervals);
+  if (newToolIntervals.length > 0) {
+    state.mergedToolIntervals = mergeIntervals(
+      state.mergedToolIntervals.length > 0
+        ? state.mergedToolIntervals.concat(newToolIntervals)
+        : newToolIntervals
+    );
   }
-  const toolBreakdown = [...toolBreakdownMap.values()].sort(
-    (a, b) => b.durationSec - a.durationSec || b.calls - a.calls
-  );
+  for (const [turnIdx, intervals] of newTurnToolIntervals.entries()) {
+    const prevMerged = state.turnMergedToolIntervals.get(turnIdx);
+    const merged = mergeIntervals(prevMerged ? prevMerged.concat(intervals) : intervals);
+    state.turnMergedToolIntervals.set(turnIdx, merged);
+    if (state.turns[turnIdx]) {
+      state.turns[turnIdx].toolDurationSec = sumMergedIntervalsSec(merged);
+    }
+  }
+}
 
-  // 4.3 遍历 generatorMetadata 聚合全局、按官方具体型号分组、每步请求耗时与上下文数据
-  let totalUncachedInput = 0;
-  let totalCacheRead = 0;
-  let totalCacheCreation = 0;
-  let totalOutput = 0;
-  let totalThinkingTokens = 0;
-  let totalModelDurationSec = 0;
-  let totalStreamingDurationSec = 0;
-  let totalStreamingOutputTokens = 0;
-  let ttftSumSec = 0;
-  let ttftCount = 0;
-  const ttftSamples = [];
-  let validCallCount = 0;
-  let failedCalls = 0;
-  let failedDurationSec = 0;
-
-  let firstContextMeta = null;
-  let latestContextMeta = null;
-  let latestContextStepIdx = -1;
-  let latestContextOrderIdx = -1;
-  let latestExactBreakdown = null;
-  let latestExactBreakdownStepIdx = -1;
-
-  let firstActualPromptTokens = 0;
-  let latestActualPromptTokens = 0;
-  let latestActualStepIdx = -1;
-  let latestActualOrderIdx = -1;
-  let latestCallOutputTokens = 0;
-  let latestCallThinkingTokens = 0;
-  let latestCallRawEnum = '';
-  let peakContextTokens = 0;
-  const rawContextHistory = [];
-
-  let latestModelDisplay = '';
-  let latestResponseModel = '';
-  let latestThinkingLevel = '';
-  let latestProvider = 'google-gemini';
-
-  const modelMap = new Map();
-  const enumFallbackMap = new Map();
-  const requestSteps = [];
-  const coveredMessageIds = new Set();
-  const coveredStepIndices = new Set();
-
-  // 轻量预扫描：建立内部枚举占位符到真实官方型号/思考等级的保底映射
-  for (let i = 0; i < generatorMetadata.length; i++) {
+/** 轻量预扫描 generatorMetadata[startIdx .. endIdx - 1] 补充内部枚举到官方真实型号的映射 */
+function prescanEnumsIntoMap(enumFallbackMap, generatorMetadata, startIdx, endIdx, skipEnums = null) {
+  for (let i = startIdx; i < endIdx; i++) {
     const cm = generatorMetadata[i]?.chatModel;
     if (!cm) continue;
     const rawEnum = cm.model || cm.usage?.model || cm.customMetadata?.model_enum || '';
-    if (!rawEnum) continue;
+    if (!rawEnum || (skipEnums && skipEnums.has(rawEnum))) continue;
     const parsed = parseModelDisplayAndEffort(
       cm.modelDisplayName,
       rawEnum,
@@ -510,74 +777,13 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
       });
     }
   }
+}
 
-  function recordModelUsage({
-    exactModel,
-    thinkingLevel,
-    provider,
-    inTok,
-    cacheReadTok,
-    cacheCreateTok,
-    outTok,
-    thinkingTok,
-    durSec,
-    ttftSec = 0,
-    streamSec = 0
-  }) {
-    const thinkingKey = (thinkingLevel || 'default').toLowerCase();
-    const key = `${provider}::${exactModel}::${thinkingKey}`;
-    let entry = modelMap.get(key);
-    if (!entry) {
-      entry = {
-        key,
-        exactModel,
-        responseModel: exactModel,
-        thinkingLevel: thinkingLevel || '',
-        provider,
-        callCount: 0,
-        uncachedInputTokens: 0,
-        cacheReadTokens: 0,
-        cacheCreationTokens: 0,
-        outputTokens: 0,
-        thinkingTokens: 0,
-        totalTokens: 0,
-        durationSec: 0,
-        ttftSumSec: 0,
-        ttftCount: 0,
-        streamDurSec: 0,
-        streamOutTok: 0,
-        cacheHitRate: 0,
-        avgTtftSec: 0,
-        avgTps: 0,
-        tpsIsEndToEnd: false,
-        sharePercent: 0
-      };
-      modelMap.set(key, entry);
-    }
-    entry.callCount++;
-    entry.uncachedInputTokens += inTok;
-    entry.cacheReadTokens += cacheReadTok;
-    entry.cacheCreationTokens += cacheCreateTok;
-    entry.outputTokens += outTok;
-    entry.thinkingTokens += thinkingTok || 0;
-    entry.totalTokens += inTok + cacheReadTok + cacheCreateTok + outTok;
-    entry.durationSec += durSec;
-    if (ttftSec > 0) {
-      entry.ttftSumSec += ttftSec;
-      entry.ttftCount++;
-    }
-    if (streamSec > 0 && outTok > 0) {
-      entry.streamDurSec += streamSec;
-      entry.streamOutTok += outTok;
-    }
-    if (!entry.thinkingLevel && thinkingLevel) {
-      entry.thinkingLevel = thinkingLevel;
-    }
-  }
+/** 处理 generatorMetadata[startIdx .. endIdx - 1] 的 4.3 聚合 */
+function processGmRangeIntoState(state, generatorMetadata, startIdx, endIdx, trackPrefixDeps = false) {
+  if (startIdx >= endIdx) return;
 
-  let prevPromptTokens = 0;
-
-  for (let i = 0; i < generatorMetadata.length; i++) {
+  for (let i = startIdx; i < endIdx; i++) {
     const gm = generatorMetadata[i];
     const cm = gm?.chatModel;
     if (!cm) continue;
@@ -600,66 +806,82 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     const streamSec = parseProtoDurationSec(cm.streamingDuration);
     const stepModelDur = ttftSec + streamSec;
 
-    // 区分有效调用与 0-token 失败/EOF 重试记录，防止失败耗时污染成功请求均耗与 TTFT
     if (stepTotalTokens <= 0) {
       if (stepModelDur > 0) {
-        failedCalls++;
-        failedDurationSec += stepModelDur;
+        state.failedCalls++;
+        state.failedDurationSec += stepModelDur;
       }
     } else {
-      validCallCount++;
-      if (usage.messageId) coveredMessageIds.add(usage.messageId);
+      state.validCallCount++;
+      if (usage.messageId) state.coveredMessageIds.add(usage.messageId);
       for (let si = 0; si < stepIndices.length; si++) {
-        if (typeof stepIndices[si] === 'number') coveredStepIndices.add(stepIndices[si]);
+        if (typeof stepIndices[si] === 'number') state.coveredStepIndices.add(stepIndices[si]);
       }
 
-      totalUncachedInput += inTok;
-      totalCacheRead += cacheReadTok;
-      totalCacheCreation += cacheCreateTok;
-      totalOutput += outTok;
-      totalThinkingTokens += thinkingTok;
-      totalModelDurationSec += stepModelDur;
+      state.totalUncachedInput += inTok;
+      state.totalCacheRead += cacheReadTok;
+      state.totalCacheCreation += cacheCreateTok;
+      state.totalOutput += outTok;
+      state.totalThinkingTokens += thinkingTok;
+      state.totalModelDurationSec += stepModelDur;
 
       if (ttftSec > 0) {
-        ttftSumSec += ttftSec;
-        ttftCount++;
-        ttftSamples.push(ttftSec);
+        state.ttftSumSec += ttftSec;
+        state.ttftCount++;
+        state.ttftSamples.push(ttftSec);
       }
       if (streamSec > 0 && outTok > 0) {
-        totalStreamingDurationSec += streamSec;
-        totalStreamingOutputTokens += outTok;
+        state.totalStreamingDurationSec += streamSec;
+        state.totalStreamingOutputTokens += outTok;
       }
     }
 
     const rawEnum = cm.model || usage.model || cm.customMetadata?.model_enum || '';
     const provider = formatProviderName(usage.apiProvider);
+    const enumFb = rawEnum ? state.enumFallbackMap.get(rawEnum) : null;
+    if (trackPrefixDeps && rawEnum && !state.prefixSetEnums.has(rawEnum)) {
+      const explicitEffort = cm.thinkingLevel || cm.thinkingEffort || cm.reasoningEffort;
+      const parsedSelf = parseModelDisplayAndEffort(cm.modelDisplayName, rawEnum, explicitEffort);
+      if (!isRealModelId(cm.responseModel) || !parsedSelf.thinkingLevel) {
+        if (!state.prefixEnumDeps.has(rawEnum)) {
+          state.prefixEnumDeps.set(rawEnum, enumFb ? { ...enumFb } : null);
+        }
+      }
+    }
+
     const { exactModel, thinkingLevel } = resolveExactModelInfo({
       responseModel: cm.responseModel,
       modelDisplayName: cm.modelDisplayName,
       rawModel: rawEnum,
       explicitEffort: cm.thinkingLevel || cm.thinkingEffort || cm.reasoningEffort,
-      enumFallback: rawEnum ? enumFallbackMap.get(rawEnum) : null,
-      latestFallbackModel: latestResponseModel
+      enumFallback: enumFb,
+      latestFallbackModel: state.latestResponseModel
     });
 
     if (rawEnum && isRealModelId(exactModel)) {
-      enumFallbackMap.set(rawEnum, { exactModel, thinkingLevel });
+      state.enumFallbackMap.set(rawEnum, { exactModel, thinkingLevel });
+      if (trackPrefixDeps) {
+        state.prefixSetEnums.add(rawEnum);
+      }
     }
-    if (exactModel && (stepTotalTokens > 0 || !latestResponseModel)) {
-      latestResponseModel = exactModel;
-      latestModelDisplay = exactModel;
+    if (exactModel && (stepTotalTokens > 0 || !state.latestResponseModel)) {
+      state.latestResponseModel = exactModel;
+      state.latestModelDisplay = exactModel;
     }
-    if (thinkingLevel && (stepTotalTokens > 0 || !latestThinkingLevel)) {
-      latestThinkingLevel = thinkingLevel;
+    if (thinkingLevel && (stepTotalTokens > 0 || !state.latestThinkingLevel)) {
+      state.latestThinkingLevel = thinkingLevel;
     }
-    if (provider && (stepTotalTokens > 0 || !latestProvider)) {
-      latestProvider = provider;
+    if (provider && (stepTotalTokens > 0 || !state.latestProvider)) {
+      state.latestProvider = provider;
     }
 
-    const turn = findTurnForStep(turns, turnByExecId, firstStepIdx, gm.executionId);
+    if (trackPrefixDeps && gm.executionId && !state.turnByExecId.has(gm.executionId)) {
+      state.unresolvedPrefixExecIds.add(gm.executionId);
+    }
+    const turn = findTurnInState(state, firstStepIdx, gm.executionId);
 
     if (stepTotalTokens > 0) {
-      recordModelUsage({
+      recordModelUsageInState(state, {
         exactModel,
         thinkingLevel,
         provider,
@@ -687,7 +909,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
             ? outTok / stepModelDur
             : 0;
 
-      requestSteps.push({
+      state.requestSteps.push({
         sortStepIdx: firstStepIdx >= 0 ? firstStepIdx : i * 2,
         reqIndex: 0,
         turnNumber: turn ? turn.turnIndex + 1 : 1,
@@ -710,24 +932,26 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
 
       if (stepTotalIn > 0) {
         const stepContextTokens = stepTotalIn + outTok;
-        if (firstActualPromptTokens <= 0) firstActualPromptTokens = stepTotalIn;
+        if (state.firstActualPromptTokens <= 0) state.firstActualPromptTokens = stepTotalIn;
         const crossedCompact =
-          latestActualStepIdx >= 0 &&
-          lastStepIdx > latestActualStepIdx &&
-          checkpointStepIndices.some((cpIdx) => cpIdx > latestActualStepIdx && cpIdx < lastStepIdx);
-        rawContextHistory.push({
+          state.latestActualStepIdx >= 0 &&
+          lastStepIdx > state.latestActualStepIdx &&
+          state.checkpointStepIndices.some(
+            (cpIdx) => cpIdx > state.latestActualStepIdx && cpIdx < lastStepIdx
+          );
+        state.rawContextHistory.push({
           stepIdx: orderIdx,
           tokens: stepContextTokens,
           isCompact: crossedCompact
         });
-        if (stepContextTokens > peakContextTokens) peakContextTokens = stepContextTokens;
-        if (orderIdx >= latestActualOrderIdx) {
-          latestActualOrderIdx = orderIdx;
-          if (lastStepIdx >= 0) latestActualStepIdx = lastStepIdx;
-          latestActualPromptTokens = stepTotalIn;
-          latestCallOutputTokens = outTok;
-          latestCallThinkingTokens = thinkingTok;
-          latestCallRawEnum = rawEnum;
+        if (stepContextTokens > state.peakContextTokens) state.peakContextTokens = stepContextTokens;
+        if (orderIdx >= state.latestActualOrderIdx) {
+          state.latestActualOrderIdx = orderIdx;
+          if (lastStepIdx >= 0) state.latestActualStepIdx = lastStepIdx;
+          state.latestActualPromptTokens = stepTotalIn;
+          state.latestCallOutputTokens = outTok;
+          state.latestCallThinkingTokens = thinkingTok;
+          state.latestCallRawEnum = rawEnum;
         }
       }
 
@@ -750,10 +974,10 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
         if (stepTotalIn > 0) {
           const stepContextTokens = stepTotalIn + outTok;
           if (turn.baseContextTokens === null) {
-            turn.baseContextTokens = prevPromptTokens;
+            turn.baseContextTokens = state.prevPromptTokens;
           }
           turn.endContextTokens = stepContextTokens;
-          prevPromptTokens = stepContextTokens;
+          state.prevPromptTokens = stepContextTokens;
         }
         turn.providerName = provider;
         turn.modelName = exactModel;
@@ -763,41 +987,353 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
           turn.modelVariants.push(exactModel);
         }
       } else if (stepTotalIn > 0) {
-        prevPromptTokens = stepTotalIn + outTok;
+        state.prevPromptTokens = stepTotalIn + outTok;
       }
     }
 
-    // 仅由有效调用（或尚无任何有效调用时的首轮流式请求）更新 contextWindowMetadata，且禁止乱序回退覆盖
     const ctxMeta = cm.chatStartMetadata?.contextWindowMetadata;
-    const canAcceptCtx = stepTotalTokens > 0 || latestActualPromptTokens <= 0;
+    const canAcceptCtx = stepTotalTokens > 0 || state.latestActualPromptTokens <= 0;
     if (
       canAcceptCtx &&
       ctxMeta &&
       (ctxMeta.estimatedTokensUsed > 0 || ctxMeta.maxContextTokens > 0)
     ) {
-      if (!firstContextMeta) firstContextMeta = ctxMeta;
-      if (orderIdx >= latestContextOrderIdx) {
-        latestContextOrderIdx = orderIdx;
-        latestContextMeta = ctxMeta;
+      if (!state.firstContextMeta) state.firstContextMeta = ctxMeta;
+      if (orderIdx >= state.latestContextOrderIdx) {
+        state.latestContextOrderIdx = orderIdx;
+        state.latestContextMeta = ctxMeta;
         if (lastStepIdx >= 0) {
-          latestContextStepIdx = lastStepIdx;
+          state.latestContextStepIdx = lastStepIdx;
         }
         const parsedBd = parseTokenBreakdownTree(ctxMeta.tokenBreakdown);
         if (parsedBd.total > 0) {
-          latestExactBreakdown = parsedBd;
-          latestExactBreakdownStepIdx = lastStepIdx;
+          state.latestExactBreakdown = parsedBd;
+          state.latestExactBreakdownStepIdx = lastStepIdx;
+        }
+      }
+    }
+  }
+}
+
+/** 计算可安全冻结的前缀边界 (nextStepSplit, nextGmSplit)，保证前缀与尾部零跨界依赖 */
+function computeSafePrefixSplit(steps, generatorMetadata, prevStepSplit, prevGmSplit, turnByExecId) {
+  const maxStepSplit = Math.max(0, steps.length - STEP_TAIL_RESERVE);
+  let nextStepSplit = prevStepSplit;
+  while (nextStepSplit < maxStepSplit && isStepImmutableForPrefix(steps[nextStepSplit])) {
+    nextStepSplit++;
+  }
+  if (nextStepSplit < PREFIX_CACHE_MIN_STEPS - STEP_TAIL_RESERVE) {
+    return { stepSplit: 0, gmSplit: 0 };
+  }
+
+  const maxGmSplit = Math.max(0, generatorMetadata.length - GM_TAIL_RESERVE);
+  let nextGmSplit = prevGmSplit;
+  while (nextGmSplit < maxGmSplit) {
+    const gm = generatorMetadata[nextGmSplit];
+    const stepIndices = Array.isArray(gm?.stepIndices) ? gm.stepIndices : [];
+    const firstStepIdx = stepIndices.length > 0 ? stepIndices[0] : -1;
+    let crossesTail = false;
+    for (let si = 0; si < stepIndices.length; si++) {
+      if (typeof stepIndices[si] === 'number' && stepIndices[si] >= nextStepSplit) {
+        crossesTail = true;
+        break;
+      }
+    }
+    // 当首步索引无效/缺失（如 [] 或 [-1]）时，仅当 executionId 已在前缀轮次表内方可冻结，否则归属依赖全量末尾轮次
+    if (
+      !crossesTail &&
+      (typeof firstStepIdx !== 'number' || firstStepIdx < 0) &&
+      (!gm?.executionId || !turnByExecId || !turnByExecId.has(gm.executionId))
+    ) {
+      crossesTail = true;
+    }
+    if (crossesTail) break;
+    nextGmSplit++;
+  }
+
+  // 若尾部存在乱序回指前缀步骤的 GM，则保守跳过该次前缀冻结
+  for (let i = nextGmSplit; i < generatorMetadata.length; i++) {
+    const stepIndices = generatorMetadata[i]?.stepIndices;
+    if (!Array.isArray(stepIndices)) continue;
+    for (let si = 0; si < stepIndices.length; si++) {
+      if (
+        typeof stepIndices[si] === 'number' &&
+        stepIndices[si] >= 0 &&
+        stepIndices[si] < nextStepSplit
+      ) {
+        return { stepSplit: 0, gmSplit: 0 };
+      }
+    }
+  }
+
+  return { stepSplit: nextStepSplit, gmSplit: nextGmSplit };
+}
+
+/** 校验已缓存的前缀快照在当前 (steps, generatorMetadata) 下是否仍然 100% 有效 */
+function canReusePrefixSnapshot(snap, steps, generatorMetadata) {
+  if (!snap || snap.stepSplit <= 0) return false;
+  if (steps.length < snap.stepSplit || generatorMetadata.length < snap.gmSplit) return false;
+
+  for (let k = 0; k < snap.stepSplit; k++) {
+    const s = steps[k];
+    if (s !== snap.stepRefs[k]) return false;
+    if ((s?.status || '') !== snap.stepStatuses[k]) return false;
+    if ((s?.metadata?.completedAt || '') !== snap.stepCompletedAts[k]) return false;
+    if ((s?.metadata?.finishedGeneratingAt || '') !== snap.stepFinishedAts[k]) return false;
+    if ((s?.metadata?.modelUsage || null) !== snap.stepModelUsageRefs[k]) return false;
+  }
+
+  for (let i = 0; i < snap.gmSplit; i++) {
+    if (generatorMetadata[i] !== snap.gmRefs[i]) return false;
+  }
+
+  // 若前缀中存在尚未归属的 executionId，且尾部步骤补全了该 executionId 对应的轮次，须失效重算
+  const unresolvedExecIds = snap.state.unresolvedPrefixExecIds;
+  if (unresolvedExecIds && unresolvedExecIds.size > 0) {
+    for (let k = snap.stepSplit; k < steps.length; k++) {
+      const eid = steps[k]?.metadata?.executionId;
+      if (eid && unresolvedExecIds.has(eid)) {
+        return false;
+      }
+    }
+  }
+
+  const enumDeps = snap.state.prefixEnumDeps;
+  let simEnumMap = null;
+  for (let i = snap.gmSplit; i < generatorMetadata.length; i++) {
+    const gm = generatorMetadata[i];
+    const stepIndices = gm?.stepIndices;
+    if (Array.isArray(stepIndices)) {
+      for (let si = 0; si < stepIndices.length; si++) {
+        if (
+          typeof stepIndices[si] === 'number' &&
+          stepIndices[si] >= 0 &&
+          stepIndices[si] < snap.stepSplit
+        ) {
+          return false;
+        }
+      }
+    }
+    if (enumDeps && enumDeps.size > 0) {
+      const cm = gm?.chatModel;
+      const rawEnum = cm?.model || cm?.usage?.model || cm?.customMetadata?.model_enum || '';
+      if (rawEnum && enumDeps.has(rawEnum)) {
+        if (!simEnumMap) {
+          simEnumMap = new Map();
+          for (const [k, v] of enumDeps.entries()) {
+            if (v) simEnumMap.set(k, v);
+          }
+        }
+        const parsed = parseModelDisplayAndEffort(
+          cm?.modelDisplayName,
+          rawEnum,
+          cm?.thinkingLevel || cm?.thinkingEffort || cm?.reasoningEffort
+        );
+        if (isRealModelId(cm?.responseModel)) {
+          simEnumMap.set(rawEnum, {
+            exactModel: cm.responseModel.trim(),
+            thinkingLevel: parsed.thinkingLevel
+          });
+        } else if (parsed.thinkingLevel && !simEnumMap.has(rawEnum)) {
+          simEnumMap.set(rawEnum, {
+            exactModel: '',
+            thinkingLevel: parsed.thinkingLevel
+          });
         }
       }
     }
   }
 
+  if (simEnumMap) {
+    for (const [k, origVal] of enumDeps.entries()) {
+      const nextVal = simEnumMap.get(k) || null;
+      if (
+        (origVal?.exactModel || '') !== (nextVal?.exactModel || '') ||
+        (origVal?.thinkingLevel || '') !== (nextVal?.thinkingLevel || '')
+      ) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function buildPrefixSnapshot(state, steps, generatorMetadata, stepSplit, gmSplit) {
+  const stepRefs = new Array(stepSplit);
+  const stepStatuses = new Array(stepSplit);
+  const stepCompletedAts = new Array(stepSplit);
+  const stepFinishedAts = new Array(stepSplit);
+  const stepModelUsageRefs = new Array(stepSplit);
+  for (let k = 0; k < stepSplit; k++) {
+    const s = steps[k];
+    stepRefs[k] = s;
+    stepStatuses[k] = s?.status || '';
+    stepCompletedAts[k] = s?.metadata?.completedAt || '';
+    stepFinishedAts[k] = s?.metadata?.finishedGeneratingAt || '';
+    stepModelUsageRefs[k] = s?.metadata?.modelUsage || null;
+  }
+  const gmRefs = new Array(gmSplit);
+  for (let i = 0; i < gmSplit; i++) {
+    gmRefs[i] = generatorMetadata[i];
+  }
+  return {
+    stepSplit,
+    gmSplit,
+    stepRefs,
+    stepStatuses,
+    stepCompletedAts,
+    stepFinishedAts,
+    stepModelUsageRefs,
+    gmRefs,
+    state: cloneEngineState(state)
+  };
+}
+
+function computeTrajectoryStats(steps = [], generatorMetadata = [], options = {}) {
+  const usePrefixCache = !options?.disablePrefixCache && steps.length >= PREFIX_CACHE_MIN_STEPS && steps[0] && typeof steps[0] === 'object';
+  let state = null;
+  let activeStepSplit = 0;
+  let activeGmSplit = 0;
+
+  if (usePrefixCache) {
+    const cachedSnap = trajectoryPrefixCache.get(steps[0]);
+    if (cachedSnap && canReusePrefixSnapshot(cachedSnap, steps, generatorMetadata)) {
+      prefixCacheMetrics.hits++;
+      state = cloneEngineState(cachedSnap.state);
+      activeStepSplit = cachedSnap.stepSplit;
+      activeGmSplit = cachedSnap.gmSplit;
+
+      // 当尾部增长超过阈值时，以 O(Δ) 增量推进前缀快照（避免长会话尾窗不断变长）
+      const tailSteps = steps.length - activeStepSplit;
+      const tailGms = generatorMetadata.length - activeGmSplit;
+      if (tailSteps >= REBASE_TAIL_STEP_THRESHOLD || tailGms >= REBASE_TAIL_GM_THRESHOLD) {
+        const probeState = cloneEngineState(state);
+        const maxStepCand = Math.max(activeStepSplit, steps.length - STEP_TAIL_RESERVE);
+        let candStepSplit = activeStepSplit;
+        while (candStepSplit < maxStepCand && isStepImmutableForPrefix(steps[candStepSplit])) {
+          candStepSplit++;
+        }
+        if (candStepSplit > activeStepSplit) {
+          processStepsRangeIntoState(probeState, steps, activeStepSplit, candStepSplit, true);
+          const split = computeSafePrefixSplit(
+            steps,
+            generatorMetadata,
+            candStepSplit,
+            activeGmSplit,
+            probeState.turnByExecId
+          );
+          if (split.stepSplit >= candStepSplit && split.gmSplit >= activeGmSplit) {
+            if (split.stepSplit > candStepSplit) {
+              processStepsRangeIntoState(probeState, steps, candStepSplit, split.stepSplit, true);
+            }
+            prescanEnumsIntoMap(
+              probeState.enumFallbackMap,
+              generatorMetadata,
+              activeGmSplit,
+              split.gmSplit,
+              probeState.prefixSetEnums
+            );
+            processGmRangeIntoState(
+              probeState,
+              generatorMetadata,
+              activeGmSplit,
+              split.gmSplit,
+              true
+            );
+            const nextSnap = buildPrefixSnapshot(
+              probeState,
+              steps,
+              generatorMetadata,
+              split.stepSplit,
+              split.gmSplit
+            );
+            if (canReusePrefixSnapshot(nextSnap, steps, generatorMetadata)) {
+              trajectoryPrefixCache.set(steps[0], nextSnap);
+              prefixCacheMetrics.rebases++;
+              state = probeState;
+              activeStepSplit = split.stepSplit;
+              activeGmSplit = split.gmSplit;
+            }
+          }
+        }
+      }
+    } else {
+      prefixCacheMetrics.misses++;
+      const prefixState = createEmptyEngineState();
+      const maxStepCand = Math.max(0, steps.length - STEP_TAIL_RESERVE);
+      let candStepSplit = 0;
+      while (candStepSplit < maxStepCand && isStepImmutableForPrefix(steps[candStepSplit])) {
+        candStepSplit++;
+      }
+      if (candStepSplit >= PREFIX_CACHE_MIN_STEPS - STEP_TAIL_RESERVE) {
+        processStepsRangeIntoState(prefixState, steps, 0, candStepSplit, true);
+        const split = computeSafePrefixSplit(
+          steps,
+          generatorMetadata,
+          candStepSplit,
+          0,
+          prefixState.turnByExecId
+        );
+        if (split.stepSplit > 0) {
+          if (split.stepSplit > candStepSplit) {
+            processStepsRangeIntoState(prefixState, steps, candStepSplit, split.stepSplit, true);
+          }
+          prescanEnumsIntoMap(prefixState.enumFallbackMap, generatorMetadata, 0, split.gmSplit);
+          processGmRangeIntoState(prefixState, generatorMetadata, 0, split.gmSplit, true);
+          const newSnap = buildPrefixSnapshot(
+            prefixState,
+            steps,
+            generatorMetadata,
+            split.stepSplit,
+            split.gmSplit
+          );
+          if (canReusePrefixSnapshot(newSnap, steps, generatorMetadata)) {
+            trajectoryPrefixCache.set(steps[0], newSnap);
+            state = prefixState;
+            activeStepSplit = split.stepSplit;
+            activeGmSplit = split.gmSplit;
+          }
+        }
+      }
+    }
+  }
+
+  if (!state) {
+    state = createEmptyEngineState();
+    activeStepSplit = 0;
+    activeGmSplit = 0;
+  }
+
+  // 4.1 & 4.2 处理尾部（或全量）steps
+  processStepsRangeIntoState(state, steps, activeStepSplit, steps.length, false);
+
+  // 4.3 处理尾部（或全量）generatorMetadata（前缀中已被真实调用确立的枚举禁止被尾部预扫反向覆盖）
+  prescanEnumsIntoMap(
+    state.enumFallbackMap,
+    generatorMetadata,
+    activeGmSplit,
+    generatorMetadata.length,
+    activeGmSplit > 0 ? state.prefixSetEnums : null
+  );
+  processGmRangeIntoState(state, generatorMetadata, activeGmSplit, generatorMetadata.length, false);
+
+  const turns = state.turns;
+  const totalToolDurationSec = sumMergedIntervalsSec(state.mergedToolIntervals);
+  const toolBreakdown = [...state.toolBreakdownMap.values()].sort(
+    (a, b) => b.durationSec - a.durationSec || b.calls - a.calls
+  );
+
   // 4.3b 补充未进入 generatorMetadata 的特殊模型调用步（如 /compact 压缩步），messageId + stepIndices 双重去重
-  for (let idx = 0; idx < steps.length; idx++) {
+  // 仅遍历前缀与尾部携带 metadata.modelUsage 的稀疏索引，严格保持 O(Δ) 且与全量结果 100% 一致
+  const muIndices = state.modelUsageStepIndices;
+  for (let mi = 0; mi < muIndices.length; mi++) {
+    const idx = muIndices[mi];
     const s = steps[idx];
     const mu = s?.metadata?.modelUsage;
     if (!mu) continue;
-    if (mu.messageId && coveredMessageIds.has(mu.messageId)) continue;
-    if (!mu.messageId && coveredStepIndices.has(idx)) continue;
+    if (mu.messageId && state.coveredMessageIds.has(mu.messageId)) continue;
+    if (!mu.messageId && state.coveredStepIndices.has(idx)) continue;
 
     const inTok = parseInt(mu.inputTokens || '0', 10) || 0;
     const cacheReadTok = parseInt(mu.cacheReadTokens || '0', 10) || 0;
@@ -808,15 +1344,15 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     const stepTotalTokens = stepTotalIn + outTok;
     if (stepTotalTokens <= 0) continue;
 
-    validCallCount++;
-    if (mu.messageId) coveredMessageIds.add(mu.messageId);
-    coveredStepIndices.add(idx);
+    state.validCallCount++;
+    if (mu.messageId) state.coveredMessageIds.add(mu.messageId);
+    state.coveredStepIndices.add(idx);
 
-    totalUncachedInput += inTok;
-    totalCacheRead += cacheReadTok;
-    totalCacheCreation += cacheCreateTok;
-    totalOutput += outTok;
-    totalThinkingTokens += thinkingTok;
+    state.totalUncachedInput += inTok;
+    state.totalCacheRead += cacheReadTok;
+    state.totalCacheCreation += cacheCreateTok;
+    state.totalOutput += outTok;
+    state.totalThinkingTokens += thinkingTok;
 
     let durSec = 0;
     const startIso = s.metadata?.startedAt || s.metadata?.createdAt;
@@ -825,7 +1361,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
       const d = (fastParseIsoMs(endIso) - fastParseIsoMs(startIso)) / 1000;
       if (Number.isFinite(d) && d > 0 && d < 600) {
         durSec = d;
-        totalModelDurationSec += durSec;
+        state.totalModelDurationSec += durSec;
       }
     }
 
@@ -836,13 +1372,13 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
       modelDisplayName: null,
       rawModel: rawEnum,
       explicitEffort: null,
-      enumFallback: rawEnum ? enumFallbackMap.get(rawEnum) : null,
-      latestFallbackModel: latestResponseModel || 'gemini'
+      enumFallback: rawEnum ? state.enumFallbackMap.get(rawEnum) : null,
+      latestFallbackModel: state.latestResponseModel || 'gemini'
     });
 
-    recordModelUsage({
+    recordModelUsageInState(state, {
       exactModel,
-      thinkingLevel: thinkingLevel || latestThinkingLevel,
+      thinkingLevel: thinkingLevel || state.latestThinkingLevel,
       provider,
       inTok,
       cacheReadTok,
@@ -852,7 +1388,7 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
       durSec
     });
 
-    const turn = findTurnForStep(turns, turnByExecId, idx, s.metadata?.executionId);
+    const turn = findTurnInState(state, idx, s.metadata?.executionId);
     if (turn) {
       turn.modelStepCount++;
       turn.uncachedInputTokens += inTok;
@@ -868,13 +1404,13 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
         turn.responseModel = exactModel;
         turn.modelName = exactModel;
       }
-      if (!turn.thinkingLevel && (thinkingLevel || latestThinkingLevel)) {
-        turn.thinkingLevel = thinkingLevel || latestThinkingLevel;
+      if (!turn.thinkingLevel && (thinkingLevel || state.latestThinkingLevel)) {
+        turn.thinkingLevel = thinkingLevel || state.latestThinkingLevel;
       }
     }
 
     if (s.type === 'CORTEX_STEP_TYPE_CHECKPOINT' || s.checkpoint) {
-      requestSteps.push({
+      state.requestSteps.push({
         sortStepIdx: idx,
         reqIndex: 0,
         turnNumber: turn ? turn.turnIndex + 1 : turns.length,
@@ -897,11 +1433,11 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     }
   }
 
-  // 按实际步骤顺序排列每步请求并编号 #1..#N
-  requestSteps.sort((a, b) => a.sortStepIdx - b.sortStepIdx);
-  for (let i = 0; i < requestSteps.length; i++) {
-    requestSteps[i].reqIndex = i + 1;
-  }
+  // 按实际步骤顺序排列每步请求并编号 #1..#N（生成浅拷贝避免污染前缀缓存项）
+  const requestSteps = state.requestSteps
+    .slice()
+    .sort((a, b) => a.sortStepIdx - b.sortStepIdx)
+    .map((item, idx) => ({ ...item, reqIndex: idx + 1 }));
 
   // 完善每个 Turn 的汇总派生指标（保留浮点精度）
   for (const t of turns) {
@@ -921,28 +1457,28 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     }
   }
 
-  const grandTotalInput = totalUncachedInput + totalCacheRead + totalCacheCreation;
-  const grandTotalTokens = grandTotalInput + totalOutput;
-  const globalCacheHitRate = grandTotalInput > 0 ? clampPercent((totalCacheRead / grandTotalInput) * 100) : 0;
+  const grandTotalInput = state.totalUncachedInput + state.totalCacheRead + state.totalCacheCreation;
+  const grandTotalTokens = grandTotalInput + state.totalOutput;
+  const globalCacheHitRate =
+    grandTotalInput > 0 ? clampPercent((state.totalCacheRead / grandTotalInput) * 100) : 0;
   const thinkingSharePercent =
-    totalOutput > 0 ? clampPercent((totalThinkingTokens / totalOutput) * 100) : 0;
-  const avgTtftSec = ttftCount > 0 ? ttftSumSec / ttftCount : 0;
-  ttftSamples.sort((a, b) => a - b);
+    state.totalOutput > 0 ? clampPercent((state.totalThinkingTokens / state.totalOutput) * 100) : 0;
+  const avgTtftSec = state.ttftCount > 0 ? state.ttftSumSec / state.ttftCount : 0;
+  const ttftSamples = state.ttftSamples.slice().sort((a, b) => a - b);
   const p50TtftSec = calcPercentile(ttftSamples, 0.5);
   const p90TtftSec = calcPercentile(ttftSamples, 0.9);
   const maxTtftSec = ttftSamples.length > 0 ? ttftSamples[ttftSamples.length - 1] : 0;
 
   let avgTps = 0;
   let tpsIsEndToEnd = false;
-  if (totalStreamingDurationSec > 0 && totalStreamingOutputTokens > 0) {
-    avgTps = totalStreamingOutputTokens / totalStreamingDurationSec;
-  } else if (totalModelDurationSec > 0 && totalOutput > 0) {
-    avgTps = totalOutput / totalModelDurationSec;
+  if (state.totalStreamingDurationSec > 0 && state.totalStreamingOutputTokens > 0) {
+    avgTps = state.totalStreamingOutputTokens / state.totalStreamingDurationSec;
+  } else if (state.totalModelDurationSec > 0 && state.totalOutput > 0) {
+    avgTps = state.totalOutput / state.totalModelDurationSec;
     tpsIsEndToEnd = true;
   }
 
-  // 整理按模型统计列表（按总 Token 数降序，保留缓存命中率/TTFT/TPS）
-  const modelBreakdown = [...modelMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+  const modelBreakdown = [...state.modelMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
   for (const m of modelBreakdown) {
     const mIn = m.uncachedInputTokens + m.cacheReadTokens + m.cacheCreationTokens;
     m.sharePercent = grandTotalTokens > 0 ? clampPercent((m.totalTokens / grandTotalTokens) * 100) : 0;
@@ -957,28 +1493,31 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     }
   }
 
-  // 4.4 计算上下文窗口占用：优先采信服务端最新有效请求的真实总上下文（输入 + 输出，与官方原生指示器精确对齐），
-  //     保留客户端请求前预估 estimatedTokensUsed 作对照，并在 /compact 后或首轮流式态平滑回退估算
+  // 4.4 计算上下文窗口占用
   const maxContextTokens =
-    latestContextMeta?.maxContextTokens ||
-    resolveFallbackMaxContext(latestResponseModel, latestCallRawEnum);
-  const estimatedContextTokens = latestContextMeta?.estimatedTokensUsed || 0;
+    state.latestContextMeta?.maxContextTokens ||
+    resolveFallbackMaxContext(state.latestResponseModel, state.latestCallRawEnum);
+  const estimatedContextTokens = state.latestContextMeta?.estimatedTokensUsed || 0;
   const latestActualContextTokens =
-    latestActualPromptTokens > 0 ? latestActualPromptTokens + latestCallOutputTokens : 0;
-  const latestDataStepIdx = Math.max(latestActualStepIdx, latestContextStepIdx);
+    state.latestActualPromptTokens > 0
+      ? state.latestActualPromptTokens + state.latestCallOutputTokens
+      : 0;
+  const latestDataStepIdx = Math.max(state.latestActualStepIdx, state.latestContextStepIdx);
 
   let usedContextTokens = 0;
   let systemPromptTokens = 0;
   let toolDefTokens = 0;
   let conversationTokens = 0;
   let otherContextTokens = 0;
-  let contextSource = 'none'; // 'actual' | 'estimated' | 'post-compact-estimated' | 'none'
-  let contextBreakdownSource = 'heuristic'; // 'official' | 'official-scaled' | 'heuristic'
+  let contextSource = 'none';
+  let contextBreakdownSource = 'heuristic';
   let isPostCompactEstimated = false;
+  let peakContextTokens = state.peakContextTokens;
+  const rawContextHistory = state.rawContextHistory.slice();
 
   const computeHeuristicBase = (refUsed) => {
-    // 优先使用首个 chatStartMetadata.estimatedTokensUsed（跳过早期不含完整系统/工具开销的轻量调用）
-    const firstUsed = firstContextMeta?.estimatedTokensUsed || firstActualPromptTokens || refUsed;
+    const firstUsed =
+      state.firstContextMeta?.estimatedTokensUsed || state.firstActualPromptTokens || refUsed;
     const firstUserChars = turns[0]?.userTextLen || 0;
     const estimatedFirstMsgTokens =
       firstUserChars > 0 ? Math.min(Math.round(firstUserChars / 3), Math.round(firstUsed * 0.35)) : 0;
@@ -990,16 +1529,19 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     return { sys, tools: Math.max(0, baseOverhead - sys) };
   };
 
-  if (latestCheckpointStep && latestCheckpointStepIdx > latestDataStepIdx) {
+  if (state.latestCheckpointStep && state.latestCheckpointStepIdx > latestDataStepIdx) {
     isPostCompactEstimated = true;
     contextSource = 'post-compact-estimated';
     contextBreakdownSource = 'heuristic';
 
-    if (latestExactBreakdown && (latestExactBreakdown.system > 0 || latestExactBreakdown.tools > 0)) {
-      systemPromptTokens = latestExactBreakdown.system;
-      toolDefTokens = latestExactBreakdown.tools;
-    } else if (estimatedContextTokens > 0 || firstActualPromptTokens > 0) {
-      const base = computeHeuristicBase(estimatedContextTokens || firstActualPromptTokens);
+    if (
+      state.latestExactBreakdown &&
+      (state.latestExactBreakdown.system > 0 || state.latestExactBreakdown.tools > 0)
+    ) {
+      systemPromptTokens = state.latestExactBreakdown.system;
+      toolDefTokens = state.latestExactBreakdown.tools;
+    } else if (estimatedContextTokens > 0 || state.firstActualPromptTokens > 0) {
+      const base = computeHeuristicBase(estimatedContextTokens || state.firstActualPromptTokens);
       systemPromptTokens = base.sys;
       toolDefTokens = base.tools;
     } else {
@@ -1007,49 +1549,57 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
       toolDefTokens = 6100;
     }
 
-    const cpOutTok = parseInt(latestCheckpointStep?.metadata?.modelUsage?.outputTokens || '0', 10) || 0;
-    const summaryText = latestCheckpointStep?.checkpoint?.sessionSummary || '';
+    const cpOutTok =
+      parseInt(state.latestCheckpointStep?.metadata?.modelUsage?.outputTokens || '0', 10) || 0;
+    const summaryText = state.latestCheckpointStep?.checkpoint?.sessionSummary || '';
     const summaryTok = cpOutTok > 0 ? cpOutTok : Math.max(800, estimateTextTokens(summaryText));
-    const artifactsCount = Array.isArray(latestCheckpointStep?.checkpoint?.artifactSnapshots)
-      ? latestCheckpointStep.checkpoint.artifactSnapshots.length
+    const artifactsCount = Array.isArray(state.latestCheckpointStep?.checkpoint?.artifactSnapshots)
+      ? state.latestCheckpointStep.checkpoint.artifactSnapshots.length
       : 0;
-    const requestsCount = Array.isArray(latestCheckpointStep?.checkpoint?.capturedUserRequests)
-      ? latestCheckpointStep.checkpoint.capturedUserRequests.length
+    const requestsCount = Array.isArray(state.latestCheckpointStep?.checkpoint?.capturedUserRequests)
+      ? state.latestCheckpointStep.checkpoint.capturedUserRequests.length
       : 0;
     const checkpointMetaOverhead = 1800 + artifactsCount * 120 + requestsCount * 240;
 
     let postCpTokens = 0;
-    for (let idx = latestCheckpointStepIdx + 1; idx < steps.length; idx++) {
+    for (let idx = state.latestCheckpointStepIdx + 1; idx < steps.length; idx++) {
       postCpTokens += getCachedPostCpStepTokens(steps[idx]);
     }
 
     conversationTokens = summaryTok + checkpointMetaOverhead + postCpTokens;
     usedContextTokens = systemPromptTokens + toolDefTokens + conversationTokens;
     if (usedContextTokens > 0) {
-      rawContextHistory.push({ stepIdx: latestCheckpointStepIdx, tokens: usedContextTokens, isCompact: true });
+      rawContextHistory.push({
+        stepIdx: state.latestCheckpointStepIdx,
+        tokens: usedContextTokens,
+        isCompact: true
+      });
     }
   } else if (latestActualContextTokens > 0) {
     contextSource = 'actual';
     usedContextTokens = latestActualContextTokens;
     const hasFreshBreakdown =
-      latestExactBreakdown &&
-      latestExactBreakdown.total > 0 &&
-      (latestExactBreakdownStepIdx < 0 ||
-        latestActualStepIdx < 0 ||
-        latestExactBreakdownStepIdx === latestActualStepIdx);
+      state.latestExactBreakdown &&
+      state.latestExactBreakdown.total > 0 &&
+      (state.latestExactBreakdownStepIdx < 0 ||
+        state.latestActualStepIdx < 0 ||
+        state.latestExactBreakdownStepIdx === state.latestActualStepIdx);
     if (hasFreshBreakdown) {
-      const scaled = scaleBreakdownToTotal(latestExactBreakdown, usedContextTokens);
+      const scaled = scaleBreakdownToTotal(state.latestExactBreakdown, usedContextTokens);
       systemPromptTokens = scaled.system;
       toolDefTokens = scaled.tools;
       conversationTokens = scaled.messages;
       otherContextTokens = scaled.other;
       contextBreakdownSource =
-        latestExactBreakdown.total === usedContextTokens ? 'official' : 'official-scaled';
-    } else if (latestExactBreakdown && (latestExactBreakdown.system > 0 || latestExactBreakdown.tools > 0)) {
-      const baseSum = latestExactBreakdown.system + latestExactBreakdown.tools;
+        state.latestExactBreakdown.total === usedContextTokens ? 'official' : 'official-scaled';
+    } else if (
+      state.latestExactBreakdown &&
+      (state.latestExactBreakdown.system > 0 || state.latestExactBreakdown.tools > 0)
+    ) {
+      const baseSum = state.latestExactBreakdown.system + state.latestExactBreakdown.tools;
       const ratio = baseSum > usedContextTokens ? usedContextTokens / baseSum : 1;
-      systemPromptTokens = Math.round(latestExactBreakdown.system * ratio);
-      toolDefTokens = Math.round(latestExactBreakdown.tools * ratio);
+      systemPromptTokens = Math.round(state.latestExactBreakdown.system * ratio);
+      toolDefTokens = Math.round(state.latestExactBreakdown.tools * ratio);
       conversationTokens = Math.max(0, usedContextTokens - systemPromptTokens - toolDefTokens);
       contextBreakdownSource = 'official-scaled';
     } else {
@@ -1063,14 +1613,14 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     contextSource = 'estimated';
     usedContextTokens = estimatedContextTokens;
     if (usedContextTokens > peakContextTokens) peakContextTokens = usedContextTokens;
-    if (latestExactBreakdown && latestExactBreakdown.total > 0) {
-      const scaled = scaleBreakdownToTotal(latestExactBreakdown, usedContextTokens);
+    if (state.latestExactBreakdown && state.latestExactBreakdown.total > 0) {
+      const scaled = scaleBreakdownToTotal(state.latestExactBreakdown, usedContextTokens);
       systemPromptTokens = scaled.system;
       toolDefTokens = scaled.tools;
       conversationTokens = scaled.messages;
       otherContextTokens = scaled.other;
       contextBreakdownSource =
-        latestExactBreakdown.total === usedContextTokens ? 'official' : 'official-scaled';
+        state.latestExactBreakdown.total === usedContextTokens ? 'official' : 'official-scaled';
     } else {
       const base = computeHeuristicBase(usedContextTokens);
       systemPromptTokens = base.sys;
@@ -1087,7 +1637,10 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     latestActualContextTokens > 0 && estimatedContextTokens > 0
       ? latestActualContextTokens - estimatedContextTokens
       : null;
-  const latestVisibleOutputTokens = Math.max(0, latestCallOutputTokens - latestCallThinkingTokens);
+  const latestVisibleOutputTokens = Math.max(
+    0,
+    state.latestCallOutputTokens - state.latestCallThinkingTokens
+  );
 
   rawContextHistory.sort((a, b) => a.stepIdx - b.stepIdx);
   const contextHistory = downsampleContextHistory(rawContextHistory, 24);
@@ -1095,13 +1648,13 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
   return {
     turnsCount: turns.length,
     stepsCount: steps.length,
-    validCallCount,
-    failedCalls,
-    failedDurationSec,
-    modelDurationSec: totalModelDurationSec,
+    validCallCount: state.validCallCount,
+    failedCalls: state.failedCalls,
+    failedDurationSec: state.failedDurationSec,
+    modelDurationSec: state.totalModelDurationSec,
     toolDurationSec: totalToolDurationSec,
-    totalToolCalls,
-    totalToolErrors,
+    totalToolCalls: state.totalToolCalls,
+    totalToolErrors: state.totalToolErrors,
     toolBreakdown,
     avgTtftSec,
     p50TtftSec,
@@ -1110,11 +1663,11 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     avgTps,
     tpsIsEndToEnd,
     totalInputTokens: grandTotalInput,
-    uncachedInputTokens: totalUncachedInput,
-    cacheReadTokens: totalCacheRead,
-    cacheCreationTokens: totalCacheCreation,
-    outputTokens: totalOutput,
-    totalThinkingTokens,
+    uncachedInputTokens: state.totalUncachedInput,
+    cacheReadTokens: state.totalCacheRead,
+    cacheCreationTokens: state.totalCacheCreation,
+    outputTokens: state.totalOutput,
+    totalThinkingTokens: state.totalThinkingTokens,
     thinkingSharePercent,
     totalTokens: grandTotalTokens,
     cacheHitRate: globalCacheHitRate,
@@ -1124,10 +1677,11 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     contextUsedPercent,
     contextSource,
     contextBreakdownSource,
-    actualPromptTokens: latestActualPromptTokens,
+    actualPromptTokens: state.latestActualPromptTokens,
     estimatedContextTokens,
     contextEstimateDiffTokens,
-    latestCallOutputTokens,
+    latestCallOutputTokens: state.latestCallOutputTokens,
+    latestCallThinkingTokens: state.latestCallThinkingTokens,
     latestVisibleOutputTokens,
     peakContextTokens,
     contextHistory,
@@ -1135,11 +1689,11 @@ function computeTrajectoryStats(steps = [], generatorMetadata = []) {
     toolDefTokens,
     conversationTokens,
     otherContextTokens,
-    compactionCount,
+    compactionCount: state.compactionCount,
     isPostCompactEstimated,
-    latestProvider,
-    latestModelDisplay,
-    latestResponseModel,
+    latestProvider: state.latestProvider,
+    latestModelDisplay: state.latestModelDisplay,
+    latestResponseModel: state.latestResponseModel,
     modelBreakdown,
     requestSteps,
     turns
@@ -1159,7 +1713,10 @@ module.exports = {
   parseTokenBreakdownTree,
   scaleBreakdownToTotal,
   findTurnForStep,
+  mergeIntervals,
   mergeAndSumIntervalsSec,
+  getTrajectoryPrefixCacheStats,
+  clearTrajectoryPrefixCache,
   computeTrajectoryStats,
   hasMeaningfulStats
 };

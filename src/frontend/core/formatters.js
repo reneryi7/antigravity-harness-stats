@@ -173,6 +173,7 @@ function escapeHtmlAttr(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 }
@@ -285,6 +286,30 @@ function calcPercentile(sortedArr, p) {
   return sortedArr[lo] + (sortedArr[hi] - sortedArr[lo]) * weight;
 }
 
+/** 格式化美元估算金额（< $0.01 保留 4 位小数防归零，其余保留 2 位小数） */
+function formatUsdCost(usd) {
+  const n = Number(usd);
+  if (!Number.isFinite(n) || n <= 0) return '$0.00';
+  if (n < 0.01) {
+    return `$${roundToDecimals(n, 4).toFixed(4)}`;
+  }
+  const rounded = roundToDecimals(n, 2);
+  if (rounded >= 1000) {
+    const intPart = formatExactNumber(Math.floor(rounded));
+    const fracPart = rounded.toFixed(2).slice(-3);
+    return `$${intPart}${fracPart}`;
+  }
+  return `$${rounded.toFixed(2)}`;
+}
+
+/** 格式化字节大小为 B / KB / MB（统一保留一位小数） */
+function formatByteSize(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${roundTo1(n / 1024).toFixed(1)} KB`;
+  return `${roundToDecimals(n / (1024 * 1024), 2).toFixed(2)} MB`;
+}
+
 module.exports = {
   roundToDecimals,
   roundTo1,
@@ -307,5 +332,7 @@ module.exports = {
   formatCountdownZh,
   formatResetClockZh,
   formatResetFullZh,
-  calcPercentile
+  calcPercentile,
+  formatUsdCost,
+  formatByteSize
 };

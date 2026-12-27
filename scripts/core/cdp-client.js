@@ -11,6 +11,89 @@ const crypto = require('crypto');
 const { ofs, ROAMING_APPDATA } = require('./constants-and-paths');
 const { loadZhFrontendInjectScript } = require('./zh-patch-sync');
 
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_WS_FRAGMENT_BYTES = 64 * 1024 * 1024;
+
+function computeWsAcceptKey(secKey) {
+  return crypto
+    .createHash('sha1')
+    .update(String(secKey || '') + WS_GUID, 'ascii')
+    .digest('base64');
+}
+
+/** 严格校验 RFC 6455 HTTP 101 Switching Protocols 握手响应头与 Sec-WebSocket-Accept */
+function validateWsHandshakeResponse(headerStr, secKey) {
+  if (typeof headerStr !== 'string' || !headerStr) {
+    return { ok: false, error: 'ws_handshake_empty' };
+  }
+  const lines = headerStr.split(/\r?\n/);
+  const statusLine = (lines[0] || '').trim();
+  if (!/^HTTP\/1\.1\s+101(?:\s|$)/i.test(statusLine)) {
+    return { ok: false, error: 'ws_handshake_status_not_101' };
+  }
+  const headers = Object.create(null);
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const val = line.slice(colon + 1).trim();
+    headers[name] = headers[name] ? `${headers[name]}, ${val}` : val;
+  }
+  const upgradeVal = String(headers['upgrade'] || '').toLowerCase();
+  const hasWsUpgrade = upgradeVal
+    .split(',')
+    .some((tok) => tok.trim() === 'websocket');
+  if (!hasWsUpgrade) {
+    return { ok: false, error: 'ws_handshake_missing_upgrade' };
+  }
+  const connVal = String(headers['connection'] || '').toLowerCase();
+  const hasConnUpgrade = connVal
+    .split(',')
+    .some((tok) => tok.trim() === 'upgrade');
+  if (!hasConnUpgrade) {
+    return { ok: false, error: 'ws_handshake_missing_connection_upgrade' };
+  }
+  const acceptVal = String(headers['sec-websocket-accept'] || '').trim();
+  const expectedAccept = computeWsAcceptKey(secKey);
+  if (!acceptVal || acceptVal !== expectedAccept) {
+    return { ok: false, error: 'ws_handshake_invalid_accept' };
+  }
+  return { ok: true };
+}
+
+function encodeWsClientFrame(opcode, payloadInput) {
+  const payload = Buffer.isBuffer(payloadInput)
+    ? payloadInput
+    : Buffer.from(String(payloadInput || ''), 'utf8');
+  const len = payload.length;
+  const maskKey = crypto.randomBytes(4);
+  let headerLen = 2;
+  if (len >= 126 && len <= 65535) headerLen += 2;
+  else if (len > 65535) headerLen += 8;
+
+  const frame = Buffer.alloc(headerLen + 4 + len);
+  frame[0] = 0x80 | (opcode & 0x0f); // FIN + opcode
+  let offset = 2;
+  if (len < 126) {
+    frame[1] = 0x80 | len;
+  } else if (len <= 65535) {
+    frame[1] = 0x80 | 126;
+    frame.writeUInt16BE(len, 2);
+    offset = 4;
+  } else {
+    frame[1] = 0x80 | 127;
+    frame.writeBigUInt64BE(BigInt(len), 2);
+    offset = 10;
+  }
+  maskKey.copy(frame, offset);
+  offset += 4;
+  for (let i = 0; i < len; i++) {
+    frame[offset + i] = payload[i] ^ maskKey[i & 3];
+  }
+  return frame;
+}
+
 function sendCdpCommandsOverRawWs(wsUrl, commands, timeoutMs = 4000) {
   return new Promise((resolve) => {
     let settled = false;
@@ -41,41 +124,30 @@ function sendCdpCommandsOverRawWs(wsUrl, commands, timeoutMs = 4000) {
 
     let upgraded = false;
     let rxBuf = Buffer.alloc(0);
+    let fragOpcode = null;
+    let fragChunks = [];
+    let fragBytes = 0;
     const pendingIds = new Set(commands.map((c) => c.id));
     const responses = new Map();
 
-    function encodeClientTextFrame(str) {
-      const payload = Buffer.from(str, 'utf8');
-      const len = payload.length;
-      const maskKey = crypto.randomBytes(4);
-      let headerLen = 2;
-      if (len >= 126 && len <= 65535) headerLen += 2;
-      else if (len > 65535) headerLen += 8;
-
-      const frame = Buffer.alloc(headerLen + 4 + len);
-      frame[0] = 0x81; // FIN + Text frame
-      let offset = 2;
-      if (len < 126) {
-        frame[1] = 0x80 | len;
-      } else if (len <= 65535) {
-        frame[1] = 0x80 | 126;
-        frame.writeUInt16BE(len, 2);
-        offset = 4;
-      } else {
-        frame[1] = 0x80 | 127;
-        frame.writeBigUInt64BE(BigInt(len), 2);
-        offset = 10;
-      }
-      maskKey.copy(frame, offset);
-      offset += 4;
-      for (let i = 0; i < len; i++) {
-        frame[offset + i] = payload[i] ^ maskKey[i & 3];
-      }
-      return frame;
+    function handleTextMessage(text) {
+      try {
+        const msg = JSON.parse(text);
+        if (msg && msg.id !== undefined && pendingIds.has(msg.id)) {
+          responses.set(msg.id, msg);
+          pendingIds.delete(msg.id);
+          if (pendingIds.size === 0) {
+            finish({ ok: true, responses });
+            return true;
+          }
+        }
+      } catch {}
+      return false;
     }
 
     function parseIncomingFrames() {
       while (rxBuf.length >= 2) {
+        const fin = (rxBuf[0] & 0x80) !== 0;
         const opcode = rxBuf[0] & 0x0f;
         const isMasked = (rxBuf[1] & 0x80) !== 0;
         let payloadLen = rxBuf[1] & 0x7f;
@@ -87,7 +159,12 @@ function sendCdpCommandsOverRawWs(wsUrl, commands, timeoutMs = 4000) {
           offset = 4;
         } else if (payloadLen === 127) {
           if (rxBuf.length < 10) return;
-          payloadLen = Number(rxBuf.readBigUInt64BE(2));
+          const bigLen = rxBuf.readBigUInt64BE(2);
+          if (bigLen > BigInt(MAX_WS_FRAGMENT_BYTES)) {
+            finish({ ok: false, error: 'ws_frame_too_large' });
+            return;
+          }
+          payloadLen = Number(bigLen);
           offset = 10;
         }
 
@@ -102,22 +179,57 @@ function sendCdpCommandsOverRawWs(wsUrl, commands, timeoutMs = 4000) {
         }
         rxBuf = rxBuf.subarray(offset + maskBytes + payloadLen);
 
+        // RFC 6455 §5.5：控制帧（Close/Ping/Pong）可穿插在分片消息中间，不得破坏分片重组状态
         if (opcode === 0x08) {
-          finish({ ok: responses.size > 0, responses });
+          try {
+            socket.write(encodeWsClientFrame(0x08, Buffer.alloc(0)));
+          } catch {}
+          finish({ ok: pendingIds.size === 0, responses });
           return;
         }
-        if (opcode === 0x01) {
+        if (opcode === 0x09) {
+          // RFC 6455 §5.5.2/§5.5.3：收到 Ping 必须立即回复携带相同载荷（控制帧上限 125 字节）的 Pong 帧
           try {
-            const msg = JSON.parse(payload.toString('utf8'));
-            if (msg && msg.id !== undefined && pendingIds.has(msg.id)) {
-              responses.set(msg.id, msg);
-              pendingIds.delete(msg.id);
-              if (pendingIds.size === 0) {
-                finish({ ok: true, responses });
-                return;
-              }
-            }
+            socket.write(encodeWsClientFrame(0x0a, Buffer.from(payload.subarray(0, 125))));
           } catch {}
+          continue;
+        }
+        if (opcode === 0x0a) {
+          continue;
+        }
+
+        // RFC 6455 §5.4：支持单帧与多帧分片消息重组 (FIN=0 -> opcode=0x00 ... FIN=1)
+        if (opcode === 0x01 || opcode === 0x02) {
+          if (fin) {
+            fragOpcode = null;
+            fragChunks = [];
+            fragBytes = 0;
+            if (opcode === 0x01) {
+              if (handleTextMessage(payload.toString('utf8'))) return;
+            }
+          } else {
+            fragOpcode = opcode;
+            fragChunks = [Buffer.from(payload)];
+            fragBytes = payload.length;
+          }
+        } else if (opcode === 0x00) {
+          if (fragOpcode === null) continue;
+          if (fragBytes + payload.length > MAX_WS_FRAGMENT_BYTES) {
+            finish({ ok: false, error: 'ws_fragment_overflow' });
+            return;
+          }
+          fragChunks.push(Buffer.from(payload));
+          fragBytes += payload.length;
+          if (fin) {
+            const assembled = Buffer.concat(fragChunks, fragBytes);
+            const doneOpcode = fragOpcode;
+            fragOpcode = null;
+            fragChunks = [];
+            fragBytes = 0;
+            if (doneOpcode === 0x01) {
+              if (handleTextMessage(assembled.toString('utf8'))) return;
+            }
+          }
         }
       }
     }
@@ -143,13 +255,18 @@ function sendCdpCommandsOverRawWs(wsUrl, commands, timeoutMs = 4000) {
         if (sep === -1) return;
         const headerStr = rxBuf.subarray(0, sep).toString('utf8');
         rxBuf = rxBuf.subarray(sep + 4);
-        if (!headerStr.includes('101')) {
-          finish({ ok: false, error: 'ws_handshake_rejected' });
+        const hsCheck = validateWsHandshakeResponse(headerStr, secKey);
+        if (!hsCheck.ok) {
+          finish({ ok: false, error: hsCheck.error || 'ws_handshake_rejected' });
           return;
         }
         upgraded = true;
+        if (pendingIds.size === 0) {
+          finish({ ok: true, responses });
+          return;
+        }
         for (const cmd of commands) {
-          socket.write(encodeClientTextFrame(JSON.stringify(cmd)));
+          socket.write(encodeWsClientFrame(0x01, JSON.stringify(cmd)));
         }
       }
       if (upgraded && rxBuf.length > 0) {
@@ -273,9 +390,8 @@ async function inspectLiveWindowsState() {
 /**
  * 实时连接当前运行中的 Antigravity CDP 端口，对所有已打开的主界面窗口：
  *   1. (可选) 若安装了汉化补丁且页面尚未汉化，自动热注入前端中文翻译引擎
- *   2. 热注入 Harness Stats 扩展脚本 (Runtime.evaluate)
- *   3. 注册 Page.addScriptToEvaluateOnNewDocument 确保同窗口后续刷新自动生效
- *   4. 回读页面加载状态与 electronNative 桥接状态，辅助诊断 ASAR 缓存失配
+ *   2. 热注入 Harness Stats 扩展脚本 (Runtime.evaluate)；短连接断开即失效的 Page.addScriptToEvaluateOnNewDocument 已移除（跨刷新持久化由 ASAR 三通道静态引导接管）
+ *   3. 回读页面加载状态与 electronNative 桥接状态，辅助诊断 ASAR 缓存失配
  */
 async function hotInjectRunningWindows(extSourceCode, options = {}) {
   const { forceReload = false, alsoInjectZhIfMissing = true } = options;
@@ -319,19 +435,13 @@ async function hotInjectRunningWindows(extSourceCode, options = {}) {
 
   for (const page of pages) {
     const cmds = [
-      { id: 1, method: 'Page.enable', params: {} },
       {
-        id: 2,
-        method: 'Page.addScriptToEvaluateOnNewDocument',
-        params: { source: extSourceCode }
-      },
-      {
-        id: 3,
+        id: 1,
         method: 'Runtime.evaluate',
         params: { expression: evalExpression, returnByValue: true }
       },
       {
-        id: 4,
+        id: 2,
         method: 'Runtime.evaluate',
         params: {
           expression: `JSON.stringify({
@@ -348,7 +458,7 @@ async function hotInjectRunningWindows(extSourceCode, options = {}) {
     const res = await sendCdpCommandsOverRawWs(page.webSocketDebuggerUrl, cmds, 5000);
     let diag = null;
     try {
-      const raw = res.responses?.get(4)?.result?.result?.value;
+      const raw = res.responses?.get(2)?.result?.result?.value;
       if (raw) diag = JSON.parse(raw);
     } catch {}
     if (res.ok && (!diag || diag.loaded)) {
@@ -406,6 +516,10 @@ async function hotCleanupRunningWindows() {
 }
 
 module.exports = {
+  WS_GUID,
+  computeWsAcceptKey,
+  validateWsHandshakeResponse,
+  encodeWsClientFrame,
   getDevToolsPortSignature,
   getActiveDevToolsPort,
   fetchCdpTargets,

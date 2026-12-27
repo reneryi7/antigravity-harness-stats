@@ -25,13 +25,11 @@ const LOG_FILE_PATH = path.join(HARNESS_DATA_DIR, 'auto_heal.log');
 const AUTO_HEAL_VBS_PATH = path.join(HARNESS_DATA_DIR, 'harness_guardian.vbs');
 const UPDATE_RUNNER_VBS_PATH = path.join(HARNESS_DATA_DIR, 'update_runner.vbs');
 const NODE_WATCHER_JS_PATH = path.join(HARNESS_DATA_DIR, 'daemon', 'node-watcher.js');
+const NODE_WATCHER_LAUNCHER_PS1_PATH = path.join(HARNESS_DATA_DIR, 'launch_node_watcher.ps1');
 
 const REG_RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 const REG_APPROVED_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
 const TASK_AND_REG_NAME = 'AntigravityHarnessStatsAutoHeal';
-
-const MAX_LOG_BYTES = 256 * 1024; // 256 KB 自动轮转上限
-const KEEP_LOG_BYTES = 128 * 1024;
 
 const VALID_RELAUNCH_POLICIES = new Set(['auto', 'notify', 'off']);
 const DEFAULT_DAEMON_CONFIG = Object.freeze({
@@ -82,27 +80,9 @@ function saveDaemonConfig(partial, configPath = DAEMON_CONFIG_FILE) {
   return merged;
 }
 
-/** 写入守护日志（内置 256 KB 自动截断轮转，防止常年使用后日志文件无限膨胀） */
+/** 写入守护日志（复用 core 统一 256 KB 自动截断轮转实现） */
 function appendLog(msg) {
-  try {
-    if (!ofs.existsSync(HARNESS_DATA_DIR)) {
-      ofs.mkdirSync(HARNESS_DATA_DIR, { recursive: true });
-    }
-    if (ofs.existsSync(LOG_FILE_PATH)) {
-      try {
-        const st = ofs.statSync(LOG_FILE_PATH);
-        if (st.size > MAX_LOG_BYTES) {
-          const buf = ofs.readFileSync(LOG_FILE_PATH);
-          const tail = buf.subarray(Math.max(0, buf.length - KEEP_LOG_BYTES));
-          const nlIdx = tail.indexOf(0x0a);
-          const cleanTail = nlIdx >= 0 ? tail.subarray(nlIdx + 1) : tail;
-          ofs.writeFileSync(LOG_FILE_PATH, cleanTail);
-        }
-      } catch {}
-    }
-    const line = `[${new Date().toISOString()}] ${msg}\r\n`;
-    ofs.appendFileSync(LOG_FILE_PATH, line, 'utf8');
-  } catch {}
+  core.appendRotatingLog(msg, { logPath: LOG_FILE_PATH });
 }
 
 function readRecentLogs(maxLines = 5, logPath = LOG_FILE_PATH) {
@@ -266,6 +246,7 @@ module.exports = {
   AUTO_HEAL_VBS_PATH,
   UPDATE_RUNNER_VBS_PATH,
   NODE_WATCHER_JS_PATH,
+  NODE_WATCHER_LAUNCHER_PS1_PATH,
   REG_RUN_KEY,
   REG_APPROVED_KEY,
   TASK_AND_REG_NAME,

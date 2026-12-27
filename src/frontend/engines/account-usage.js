@@ -16,6 +16,7 @@ const MAX_CONV_WATERMARKS = 400;
 
 let storeCache = null;
 let saveTimer = null;
+let accountStoreDirty = false;
 let pendingDeltaQueue = []; // 未落盘的跨窗口增量/快照队列，防多窗口写 localStorage 互相覆盖或重复记账
 
 /** 将邮箱格式化为紧凑且保护隐私的展示标签 */
@@ -204,40 +205,49 @@ function flushAccountUsageStoreNow() {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  accountStoreDirty = false;
   if (!storeCache || typeof localStorage === 'undefined') return;
   try {
     let target = storeCache;
-    if (pendingDeltaQueue.length > 0) {
-      const disk = readStoreFromStorageRaw();
-      if (disk) {
-        for (const [acctId, memAcct] of Object.entries(storeCache.accounts || {})) {
-          if (!disk.accounts[acctId]) {
-            disk.accounts[acctId] = createEmptyAccountRecord(memAcct, memAcct.lastSeenAt || Date.now());
-          } else {
-            if (memAcct.email) disk.accounts[acctId].email = memAcct.email;
-            if (memAcct.name) disk.accounts[acctId].name = memAcct.name;
-            if (memAcct.displayName) disk.accounts[acctId].displayName = memAcct.displayName;
-            if (memAcct.planName) disk.accounts[acctId].planName = memAcct.planName;
-            if (memAcct.activeSinceAt) {
-              disk.accounts[acctId].activeSinceAt = Math.max(
-                disk.accounts[acctId].activeSinceAt || 0,
-                memAcct.activeSinceAt
-              );
-            }
+    const disk = readStoreFromStorageRaw();
+    if (disk) {
+      for (const [acctId, memAcct] of Object.entries(storeCache.accounts || {})) {
+        if (!disk.accounts[acctId]) {
+          const rec = createEmptyAccountRecord(memAcct, memAcct.lastSeenAt || Date.now());
+          if (memAcct.firstSeenAt) rec.firstSeenAt = memAcct.firstSeenAt;
+          if (memAcct.activeSinceAt) rec.activeSinceAt = memAcct.activeSinceAt;
+          disk.accounts[acctId] = rec;
+        } else {
+          if (memAcct.email) disk.accounts[acctId].email = memAcct.email;
+          if (memAcct.name) disk.accounts[acctId].name = memAcct.name;
+          if (memAcct.displayName) disk.accounts[acctId].displayName = memAcct.displayName;
+          if (memAcct.planName) disk.accounts[acctId].planName = memAcct.planName;
+          if (memAcct.lastSeenAt) {
+            disk.accounts[acctId].lastSeenAt = Math.max(
+              disk.accounts[acctId].lastSeenAt || 0,
+              memAcct.lastSeenAt
+            );
+          }
+          if (memAcct.activeSinceAt) {
+            disk.accounts[acctId].activeSinceAt = Math.max(
+              disk.accounts[acctId].activeSinceAt || 0,
+              memAcct.activeSinceAt
+            );
           }
         }
-        if (storeCache.activeAccountId) {
-          disk.activeAccountId = storeCache.activeAccountId;
-        }
-        // 在磁盘最新快照与水位之上重放本窗口队列：增量项无损累加，快照项按高水位自动去重防多窗翻倍
-        for (let i = 0; i < pendingDeltaQueue.length; i++) {
-          applyItemToStore(disk, pendingDeltaQueue[i]);
-        }
-        target = disk;
-        storeCache = disk;
       }
-      pendingDeltaQueue = [];
+      if (storeCache.activeAccountId) {
+        disk.activeAccountId = storeCache.activeAccountId;
+      }
+      // 在磁盘最新快照与水位之上重放本窗口队列：增量项无损累加，快照项按高水位自动去重防多窗翻倍；
+      // 即使 pendingDeltaQueue 为空（如周期性 observeCurrentAccount / 退出落盘），也不覆盖其他窗口已写入的桶与水位！
+      for (let i = 0; i < pendingDeltaQueue.length; i++) {
+        applyItemToStore(disk, pendingDeltaQueue[i]);
+      }
+      target = disk;
+      storeCache = disk;
     }
+    pendingDeltaQueue = [];
 
     const nowMs = Date.now();
     for (const acct of Object.values(target.accounts || {})) {
@@ -257,6 +267,7 @@ function flushAccountUsageStoreNow() {
 }
 
 function scheduleSaveAccountUsageStore() {
+  accountStoreDirty = true;
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
@@ -264,11 +275,19 @@ function scheduleSaveAccountUsageStore() {
   }, 500);
 }
 
+/** 若存在尚未落盘的账号切换或 Token 增量，立即同步刷盘（供 pagehide / beforeunload / 热重载调用） */
+function flushPendingAccountUsageStore() {
+  if (saveTimer !== null || accountStoreDirty || pendingDeltaQueue.length > 0) {
+    flushAccountUsageStoreNow();
+  }
+}
+
 function clearAccountUsageStore() {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  accountStoreDirty = false;
   pendingDeltaQueue = [];
   storeCache = createEmptyStore();
   try {
@@ -279,6 +298,7 @@ function clearAccountUsageStore() {
 }
 
 function disposeAccountUsageTimers() {
+  flushPendingAccountUsageStore();
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -562,6 +582,7 @@ module.exports = {
   loadAccountUsageStore,
   reloadAccountUsageStoreFromStorage,
   flushAccountUsageStoreNow,
+  flushPendingAccountUsageStore,
   clearAccountUsageStore,
   disposeAccountUsageTimers,
   extractAccountInfoFromResponses,

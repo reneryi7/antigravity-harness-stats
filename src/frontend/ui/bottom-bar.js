@@ -15,6 +15,7 @@ const {
 const { ICONS } = require('../core/icons');
 const { resolveQuotaViewModel } = require('../engines/official-quota');
 const { hasMeaningfulStats } = require('../engines/trajectory-stats');
+const { applyColorSchemeToRoot } = require('./theme-sync');
 const {
   createPillButton,
   isAnchorPopoverOpen,
@@ -92,6 +93,7 @@ function createBottomBarHost(paneKey) {
   host.dataset.hsPaneKey = paneKey || '';
   host.setAttribute('translate', 'no');
   host.setAttribute('data-i18n-translated', 'skip');
+  applyColorSchemeToRoot(host);
 
   const bar = document.createElement('div');
   bar.className = `${BOTTOM_BAR_CLASS} notranslate`;
@@ -188,6 +190,7 @@ function mountOrUpdateBottomBarForPane(pane, stats, options = {}) {
   if (host.style.display === 'none') {
     host.style.display = 'block';
   }
+  applyColorSchemeToRoot(host);
   host.dataset.hsPaneKey = pane.paneKey || '';
   host.dataset.hsCascadeId = pane.cascadeId || '';
 

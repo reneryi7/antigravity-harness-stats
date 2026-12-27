@@ -73,6 +73,7 @@ async function triggerSummarySync(forceRefresh = false) {
     const res = await syncGlobalUsageData({
       rangeStartMs: bounds.startMs,
       rangeEndMs: bounds.endMs,
+      includePreviousPeriod: true,
       forceRefresh,
       onProgress: (prog) => {
         summaryState.syncProgress = prog;
@@ -109,10 +110,45 @@ function disposeSummaryModalTimers() {
     clearTimeout(summaryState.copyTimer);
     summaryState.copyTimer = null;
   }
+  if (summaryState.rowCopyTimer) {
+    clearTimeout(summaryState.rowCopyTimer);
+    summaryState.rowCopyTimer = null;
+  }
+  summaryState.rowCopyConvId = '';
+  if (summaryState.healthCopyTimer) {
+    clearTimeout(summaryState.healthCopyTimer);
+    summaryState.healthCopyTimer = null;
+  }
+  summaryState.healthCopySuccess = false;
+  if (summaryState.exportFeedbackTimers && typeof summaryState.exportFeedbackTimers === 'object') {
+    for (const k of Object.keys(summaryState.exportFeedbackTimers)) {
+      if (summaryState.exportFeedbackTimers[k]) {
+        clearTimeout(summaryState.exportFeedbackTimers[k]);
+        summaryState.exportFeedbackTimers[k] = null;
+      }
+    }
+  }
+  if (summaryState.trendTooltipTimer) {
+    clearTimeout(summaryState.trendTooltipTimer);
+    summaryState.trendTooltipTimer = null;
+  }
+  summaryState.trendTooltipOpen = false;
+  summaryState.trendTooltipAnchorEl = null;
   if (summaryState.closeTimer) {
     clearTimeout(summaryState.closeTimer);
     summaryState.closeTimer = null;
   }
+  if (summaryState.clearCacheTimer) {
+    clearTimeout(summaryState.clearCacheTimer);
+    summaryState.clearCacheTimer = null;
+  }
+  if (summaryState.openRaf) {
+    if (typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(summaryState.openRaf);
+    }
+    summaryState.openRaf = null;
+  }
+  summaryState.lastTriggerEl = null;
 }
 
 module.exports = {

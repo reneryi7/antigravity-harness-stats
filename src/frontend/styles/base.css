@@ -1,3 +1,108 @@
+/* 扩展注入根节点双主题 color-scheme 与语义色彩变量（根治宿主未设 color-scheme 时 light-dark() 对比度倒挂） */
+:where(
+  .agy-hs-bottom-bar-host,
+  .agy-hs-turn-group,
+  .agy-hs-fallback-toolbar,
+  #agy-hs-global-summary-btn,
+  #agy-harness-popover,
+  #agy-hs-summary-backdrop,
+  #agy-hs-summary-modal,
+  #agy-hs-trend-tooltip
+) {
+  color-scheme: light dark;
+  --agy-hs-warn-fg: #b45309;
+  --agy-hs-danger-fg: #dc2626;
+  --agy-hs-danger-soft-fg: #b91c1c;
+  --agy-hs-good-fg: #047857;
+  --agy-hs-accent-blue-fg: #1d4ed8;
+  --agy-hs-accent-purple-fg: #7e22ce;
+  --agy-hs-focus-ring: #2563eb;
+  --agy-hs-tip-bg: rgba(255, 255, 255, 0.98);
+  --agy-hs-tip-fg: #0f172a;
+  --agy-hs-tip-muted: #475569;
+  --agy-hs-tip-border: rgba(15, 23, 42, 0.14);
+  --agy-hs-tip-shadow: 0 12px 32px -6px rgba(15, 23, 42, 0.22);
+}
+
+@media (prefers-color-scheme: dark) {
+  :where(
+    .agy-hs-bottom-bar-host,
+    .agy-hs-turn-group,
+    .agy-hs-fallback-toolbar,
+    #agy-hs-global-summary-btn,
+    #agy-harness-popover,
+    #agy-hs-summary-backdrop,
+    #agy-hs-summary-modal,
+    #agy-hs-trend-tooltip
+  ):not([data-agy-hs-theme="light"]) {
+    --agy-hs-warn-fg: #fbbf24;
+    --agy-hs-danger-fg: #f87171;
+    --agy-hs-danger-soft-fg: #f87171;
+    --agy-hs-good-fg: #34d399;
+    --agy-hs-accent-blue-fg: #93c5fd;
+    --agy-hs-accent-purple-fg: #d8b4fe;
+    --agy-hs-focus-ring: #60a5fa;
+    --agy-hs-tip-bg: rgba(15, 20, 30, 0.97);
+    --agy-hs-tip-fg: #e6edf3;
+    --agy-hs-tip-muted: #94a3b8;
+    --agy-hs-tip-border: rgba(148, 163, 184, 0.22);
+    --agy-hs-tip-shadow: 0 14px 36px -6px rgba(0, 0, 0, 0.65);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :where(
+    .agy-hs-bottom-bar-host,
+    .agy-hs-turn-group,
+    .agy-hs-fallback-toolbar,
+    #agy-hs-global-summary-btn,
+    #agy-harness-popover,
+    #agy-hs-summary-backdrop,
+    #agy-hs-summary-modal,
+    #agy-hs-trend-tooltip
+  ) {
+    --agy-hs-warn-fg: light-dark(#b45309, #fbbf24);
+    --agy-hs-danger-fg: light-dark(#dc2626, #f87171);
+    --agy-hs-danger-soft-fg: light-dark(#b91c1c, #f87171);
+    --agy-hs-good-fg: light-dark(#047857, #34d399);
+    --agy-hs-accent-blue-fg: light-dark(#1d4ed8, #93c5fd);
+    --agy-hs-accent-purple-fg: light-dark(#7e22ce, #d8b4fe);
+    --agy-hs-focus-ring: light-dark(#2563eb, #60a5fa);
+  }
+}
+
+[data-agy-hs-theme="light"] {
+  color-scheme: light;
+  --agy-hs-warn-fg: #b45309;
+  --agy-hs-danger-fg: #dc2626;
+  --agy-hs-danger-soft-fg: #b91c1c;
+  --agy-hs-good-fg: #047857;
+  --agy-hs-accent-blue-fg: #1d4ed8;
+  --agy-hs-accent-purple-fg: #7e22ce;
+  --agy-hs-focus-ring: #2563eb;
+  --agy-hs-tip-bg: rgba(255, 255, 255, 0.98);
+  --agy-hs-tip-fg: #0f172a;
+  --agy-hs-tip-muted: #475569;
+  --agy-hs-tip-border: rgba(15, 23, 42, 0.14);
+  --agy-hs-tip-shadow: 0 12px 32px -6px rgba(15, 23, 42, 0.22);
+}
+
+[data-agy-hs-theme="dark"] {
+  color-scheme: dark;
+  --agy-hs-warn-fg: #fbbf24;
+  --agy-hs-danger-fg: #f87171;
+  --agy-hs-danger-soft-fg: #f87171;
+  --agy-hs-good-fg: #34d399;
+  --agy-hs-accent-blue-fg: #93c5fd;
+  --agy-hs-accent-purple-fg: #d8b4fe;
+  --agy-hs-focus-ring: #60a5fa;
+  --agy-hs-tip-bg: rgba(15, 20, 30, 0.97);
+  --agy-hs-tip-fg: #e6edf3;
+  --agy-hs-tip-muted: #94a3b8;
+  --agy-hs-tip-border: rgba(148, 163, 184, 0.22);
+  --agy-hs-tip-shadow: 0 14px 36px -6px rgba(0, 0, 0, 0.65);
+}
+
 /* 底部胶囊栏外层容器查询宿主（支持多分屏窄栏无 JS 回流自适应） */
 .agy-hs-bottom-bar-host {
   display: block;
@@ -63,7 +168,11 @@
   cursor: pointer;
   transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
   white-space: nowrap;
-  outline: none;
+}
+
+.agy-hs-pill:focus-visible {
+  outline: 2px solid var(--agy-hs-focus-ring, #60a5fa);
+  outline-offset: 2px;
 }
 
 .agy-hs-pill-short {
@@ -108,39 +217,15 @@
 }
 
 .agy-hs-pill-warn {
-  color: #b45309 !important;
+  color: var(--agy-hs-warn-fg, #b45309) !important;
   border-color: color-mix(in oklab, #f59e0b 32%, transparent) !important;
   background: color-mix(in oklab, #f59e0b 9%, transparent) !important;
 }
 
-@media (prefers-color-scheme: dark) {
-  .agy-hs-pill-warn {
-    color: #fbbf24 !important;
-  }
-}
-
-@supports (color: light-dark(white, black)) {
-  .agy-hs-pill-warn {
-    color: light-dark(#b45309, #fbbf24) !important;
-  }
-}
-
 .agy-hs-pill-danger {
-  color: #dc2626 !important;
+  color: var(--agy-hs-danger-fg, #dc2626) !important;
   border-color: color-mix(in oklab, #ef4444 36%, transparent) !important;
   background: color-mix(in oklab, #ef4444 9%, transparent) !important;
-}
-
-@media (prefers-color-scheme: dark) {
-  .agy-hs-pill-danger {
-    color: #f87171 !important;
-  }
-}
-
-@supports (color: light-dark(white, black)) {
-  .agy-hs-pill-danger {
-    color: light-dark(#dc2626, #f87171) !important;
-  }
 }
 
 .agy-hs-icon {

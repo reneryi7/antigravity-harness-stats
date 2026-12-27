@@ -6,7 +6,8 @@ const {
   BOTTOM_BAR_HOST_CLASS,
   POPOVER_ID,
   TOP_BTN_ID,
-  SUMMARY_BACKDROP_ID
+  SUMMARY_BACKDROP_ID,
+  TREND_TOOLTIP_ID
 } = require('./core/constants');
 const {
   EXT_VERSION,
@@ -21,7 +22,7 @@ const {
   clearSettingsListeners
 } = require('./core/settings-store');
 const { installCrossWindowSyncListener } = require('./core/cross-window-sync');
-const { detectCascadeIdFromUrl } = require('./services/rpc-client');
+const { detectCascadeIdFromUrl, resetRpcTelemetry } = require('./services/rpc-client');
 const { hasPendingOrCompactingSteps, syncCascadeData } = require('./services/cascade-sync');
 const {
   isDocumentHidden,
@@ -44,14 +45,23 @@ const {
 const {
   syncGlobalUsageData,
   aggregateGlobalStatsForRange,
+  reloadGlobalIndexCacheFromStorage,
+  reloadDbStatCacheFromStorage,
+  flushPendingGlobalCaches,
   disposeGlobalCacheTimers
 } = require('./engines/global-usage');
 const {
   recordLiveAccountTokenDelta,
   reloadAccountUsageStoreFromStorage,
+  flushPendingAccountUsageStore,
   disposeAccountUsageTimers
 } = require('./engines/account-usage');
 const { STYLE_ID, injectStyles } = require('./ui/styles-injector');
+const {
+  syncAllInjectedRootColorSchemes,
+  initThemeSyncListener,
+  disposeThemeSyncListener
+} = require('./ui/theme-sync');
 const {
   getPopoverElement,
   hidePopoverImmediate,
@@ -150,13 +160,33 @@ function isAllIgnoredPortalMutation(mutation) {
 }
 
 const ACTIVE_POLL_MS = 650;
-const IDLE_POLL_MS = 2000;
 const RECENT_CHANGE_GRACE_MS = 4500;
 
 let activeDomObserver = null;
 let scheduleNextPollFn = null;
+let installedFetchWrapper = null;
 const paneGeneratingState = new Map(); // cascadeId -> lastKnownGeneratingBoolean
 const transientTimers = new Set();
+
+/** 安全提取 fetch init.body 文本片段，兼容 Uint8Array / ArrayBuffer / URLSearchParams，绝不因 FormData/Blob/流抛错 */
+function extractSafeFetchBodyText(rawBody) {
+  if (!rawBody) return '';
+  try {
+    if (typeof rawBody === 'string') {
+      return rawBody.length < 32000 ? rawBody : '';
+    }
+    if (typeof URLSearchParams === 'function' && rawBody instanceof URLSearchParams) {
+      const s = rawBody.toString();
+      return s.length < 32000 ? s : '';
+    }
+    if (rawBody instanceof ArrayBuffer || ArrayBuffer.isView(rawBody)) {
+      const byteLen = rawBody.byteLength || 0;
+      if (byteLen <= 0 || byteLen >= 32000 || typeof TextDecoder !== 'function') return '';
+      return new TextDecoder('utf-8', { fatal: false }).decode(rawBody);
+    }
+  } catch {}
+  return '';
+}
 
 function scheduleTransientTimer(fn, delayMs) {
   const id = setTimeout(() => {
@@ -278,6 +308,7 @@ function renderAllToDom(options = {}) {
     if (!options.quotaOnly) {
       mountOrUpdateTurnBadgesForPanes(panes);
     }
+    syncAllInjectedRootColorSchemes();
   } finally {
     // 同步清空本次自身修改产生的 MutationRecord 队列，避免异步微任务回调仍触发二次渲染
     flushSelfDomMutations();
@@ -291,8 +322,22 @@ function renderAllToDom(options = {}) {
 function wireRuntimeHooks() {
   runtimeHooks.onQuotaStale = markOfficialQuotaStale;
   runtimeHooks.onQuotaUpdated = () => renderAllToDom({ quotaOnly: true });
+  runtimeHooks.onModelContextLimitsUpdated = () => {
+    for (const cid of appState.visibleCascadeIds) {
+      triggerSync(cid, 30);
+    }
+  };
   runtimeHooks.onLiveAccountTokenDelta = recordLiveAccountTokenDelta;
   runtimeHooks.onAccountUsageStorageChanged = reloadAccountUsageStoreFromStorage;
+  runtimeHooks.onGlobalCacheStorageChanged = (rawNewValue) => {
+    reloadGlobalIndexCacheFromStorage(rawNewValue);
+    if (appState.summaryState.open && appState.summaryState.activeTab === 'dashboard') {
+      renderSummaryModalContent();
+    }
+  };
+  runtimeHooks.onDbStatCacheStorageChanged = (rawNewValue) => {
+    reloadDbStatCacheFromStorage(rawNewValue);
+  };
   runtimeHooks.onCascadeSyncedRender = (_cid, meta) => {
     if (meta && meta.dataChanged === false) return;
     renderAllToDom();
@@ -318,7 +363,7 @@ function installFetchInterceptor() {
   if (typeof orig !== 'function') return;
 
   const patchedFetch = function (input, init) {
-    const urlStr = typeof input === 'string' ? input : input?.url || '';
+    const urlStr = typeof input === 'string' ? input : input?.url || input?.href || '';
     const isLsRpc = urlStr.includes('/exa.language_server_pb.LanguageServerService/');
     const isIgnoredRpc =
       !isLsRpc ||
@@ -338,10 +383,9 @@ function installFetchInterceptor() {
 
     let observedCid = null;
     if (!isIgnoredRpc) {
-      const bodyStr = init?.body;
+      const bodyStr = extractSafeFetchBodyText(init?.body);
       if (
-        typeof bodyStr === 'string' &&
-        bodyStr.length < 32000 &&
+        bodyStr &&
         (bodyStr.includes('cascadeId') || bodyStr.includes('conversationId'))
       ) {
         const m = bodyStr.match(CASCADE_ID_BODY_RE);
@@ -368,7 +412,7 @@ function installFetchInterceptor() {
     }
 
     const p = orig.apply(this, arguments);
-    if (!isIgnoredRpc) {
+    if (!isIgnoredRpc && p && typeof p.then === 'function') {
       p.then(() => {
         if (appState.isDisposed) return;
         if (observedCid && appState.visibleCascadeIds.has(observedCid)) {
@@ -391,6 +435,7 @@ function installFetchInterceptor() {
     return p;
   };
 
+  installedFetchWrapper = patchedFetch;
   window.fetch = patchedFetch;
 }
 
@@ -484,14 +529,15 @@ function bootstrap() {
     }
   });
 
-  // 双档自适应低功耗调度：生成态 / 未完成步 / 变化后 4.5s 尾窗为 650ms 疾速刷新；空闲态退避至 2000ms 且 0 RPC；后台隐藏完全停表
+  // 真正空闲零轮询调度：仅在生成态 / 未完成步 / 变化后 4.5s 尾窗开启 650ms 短周期轮询；
+  // 稳态空闲后自动彻底停表（pollTimer = null），后续 100% 由 MutationObserver / fetch / SPA / visibilitychange / focus 事件驱动唤醒
   let lastHeartbeatUrlCid = detectCascadeIdFromUrl();
   let pollTimer = null;
   let pollDueAt = 0;
 
-  const scheduleNextPoll = (delayMs) => {
+  const scheduleNextPoll = (delayMs = ACTIVE_POLL_MS) => {
     if (appState.isDisposed || isDocumentHidden()) return;
-    const safeDelay = Math.max(120, Number(delayMs) || IDLE_POLL_MS);
+    const safeDelay = Math.max(120, Number(delayMs) || ACTIVE_POLL_MS);
     const nextDue = Date.now() + safeDelay;
     if (pollTimer && pollDueAt <= nextDue + 40) return;
     if (pollTimer) clearTimeout(pollTimer);
@@ -517,7 +563,9 @@ function bootstrap() {
         }
       }
       renderAllToDom({ forceTopGeometry: true });
-      scheduleNextPoll(ACTIVE_POLL_MS);
+      if (appState.visibleCascadeIds.size > 0) {
+        scheduleNextPoll(ACTIVE_POLL_MS);
+      }
       return;
     }
 
@@ -531,13 +579,14 @@ function bootstrap() {
       ) {
         renderAllToDom();
       }
-      scheduleNextPoll(IDLE_POLL_MS);
       return;
     }
 
     if (panes.some((p) => p.rootEl && !p.rootEl.isConnected)) {
       renderAllToDom({ forceTopGeometry: true });
-      scheduleNextPoll(ACTIVE_POLL_MS);
+      if (appState.visibleCascadeIds.size > 0) {
+        scheduleNextPoll(ACTIVE_POLL_MS);
+      }
       return;
     }
 
@@ -570,7 +619,9 @@ function bootstrap() {
       }
     }
 
-    scheduleNextPoll(keepActiveCadence ? ACTIVE_POLL_MS : IDLE_POLL_MS);
+    if (keepActiveCadence) {
+      scheduleNextPoll(ACTIVE_POLL_MS);
+    }
   };
 
   let lastFocusRefreshAt = 0;
@@ -586,7 +637,9 @@ function bootstrap() {
         triggerSync(cid, 20);
       }
     }
-    scheduleNextPoll(ACTIVE_POLL_MS);
+    if (appState.visibleCascadeIds.size > 0) {
+      scheduleNextPoll(ACTIVE_POLL_MS);
+    }
   };
 
   const onVisibilityChange = () => {
@@ -602,7 +655,9 @@ function bootstrap() {
     flushDeferredSyncOnVisible();
     refreshQuotaOnVisibleIfNeeded();
     renderAllToDom();
-    scheduleNextPoll(ACTIVE_POLL_MS);
+    if (appState.visibleCascadeIds.size > 0) {
+      scheduleNextPoll(ACTIVE_POLL_MS);
+    }
   };
 
   const onRouteChange = () => {
@@ -617,6 +672,9 @@ function bootstrap() {
       }
     }
     renderAllToDom({ forceTopGeometry: true });
+    if (appState.visibleCascadeIds.size > 0) {
+      scheduleNextPoll(ACTIVE_POLL_MS);
+    }
     if (routeFollowupTimer) clearTimeout(routeFollowupTimer);
     routeFollowupTimer = setTimeout(() => {
       routeFollowupTimer = null;
@@ -645,10 +703,17 @@ function bootstrap() {
     });
   };
 
+  const onPageExitFlush = () => {
+    flushPendingGlobalCaches();
+    flushPendingAccountUsageStore();
+  };
+
   // pointermove 与 scroll 均仅在 Popover 打开期间动态注册，此处不常驻挂载
   window.addEventListener('pointerup', onWinPointerUp, { passive: true });
   window.addEventListener('resize', onWinResize, { passive: true });
   window.addEventListener('focus', onWindowFocus, { passive: true });
+  window.addEventListener('pagehide', onPageExitFlush);
+  window.addEventListener('beforeunload', onPageExitFlush);
   document.addEventListener('visibilitychange', onVisibilityChange, { passive: true });
   navigator.windowControlsOverlay?.addEventListener?.('geometrychange', onWinResize);
   document.addEventListener('pointerdown', onDocPointerDown, true);
@@ -658,6 +723,8 @@ function bootstrap() {
   activeDomObserver = domObserver;
 
   function start() {
+    if (appState.isDisposed) return;
+    initThemeSyncListener();
     initQuotaSyncService();
     renderAllToDom({ forceTopGeometry: true });
     if (document.body) {
@@ -668,7 +735,9 @@ function bootstrap() {
     for (const cid of appState.visibleCascadeIds) {
       triggerSync(cid, 30);
     }
-    scheduleNextPoll(ACTIVE_POLL_MS);
+    if (appState.visibleCascadeIds.size > 0) {
+      scheduleNextPoll(ACTIVE_POLL_MS);
+    }
   }
 
   if (document.readyState === 'loading') {
@@ -681,6 +750,7 @@ function bootstrap() {
   window.__AGY_HARNESS_STATS__ = {
     version: EXT_VERSION,
     instanceId: INSTANCE_ID,
+    isPollingActive: () => pollTimer !== null,
     getStats: (cascadeId = null) => {
       const targetId = cascadeId || detectCascadeIdFromUrl() || appState.activeCascadeId;
       return targetId ? appState.sessionCaches.get(targetId)?.computed || null : null;
@@ -729,16 +799,19 @@ function bootstrap() {
 
   window.__AGY_HARNESS_STATS_CLEANUP__ = () => {
     appState.isDisposed = true;
+    document.removeEventListener('DOMContentLoaded', start);
     unsubscribeSettings();
     clearSettingsListeners();
     disposeCrossWindow();
     disposeSpaNav();
+    disposeThemeSyncListener();
     disposePopoverState();
     disposeSyncScheduler();
     disposeQuotaSyncService();
     disposeSummaryModalTimers();
     disposeGlobalCacheTimers();
     disposeAccountUsageTimers();
+    resetRpcTelemetry();
     if (domRenderTimer) {
       clearTimeout(domRenderTimer);
       domRenderTimer = null;
@@ -751,9 +824,14 @@ function bootstrap() {
       cancelAnimationFrame(resizeRaf);
       resizeRaf = null;
     }
-    if (typeof appState.originalFetch === 'function') {
+    if (
+      installedFetchWrapper &&
+      window.fetch === installedFetchWrapper &&
+      typeof appState.originalFetch === 'function'
+    ) {
       window.fetch = appState.originalFetch;
     }
+    installedFetchWrapper = null;
     clearTransientTimers();
     paneGeneratingState.clear();
     scheduleNextPollFn = null;
@@ -767,6 +845,8 @@ function bootstrap() {
     window.removeEventListener('pointerup', onWinPointerUp);
     window.removeEventListener('resize', onWinResize);
     window.removeEventListener('focus', onWindowFocus);
+    window.removeEventListener('pagehide', onPageExitFlush);
+    window.removeEventListener('beforeunload', onPageExitFlush);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     navigator.windowControlsOverlay?.removeEventListener?.('geometrychange', onWinResize);
     document.removeEventListener('pointerdown', onDocPointerDown, true);
@@ -778,6 +858,7 @@ function bootstrap() {
     document.getElementById(POPOVER_ID)?.remove();
     document.getElementById(TOP_BTN_ID)?.remove();
     document.getElementById(SUMMARY_BACKDROP_ID)?.remove();
+    document.getElementById(TREND_TOOLTIP_ID)?.remove();
     document.getElementById(STYLE_ID)?.remove();
     removeAllTurnBadges();
     appState.activePanes = [];
@@ -794,5 +875,6 @@ function bootstrap() {
 module.exports = {
   bootstrap,
   renderAllToDom,
-  wireRuntimeHooks
+  wireRuntimeHooks,
+  extractSafeFetchBodyText
 };

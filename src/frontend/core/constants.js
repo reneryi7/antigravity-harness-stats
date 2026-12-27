@@ -4,7 +4,7 @@
 const EXT_VERSION =
   typeof __AGY_HS_BUILD_VERSION__ === 'string' && __AGY_HS_BUILD_VERSION__
     ? __AGY_HS_BUILD_VERSION__
-    : '1.7.0';
+    : '1.8.0';
 
 const GLOBAL_CACHE_STORAGE_KEY = 'agy_hs_global_usage_index_v3';
 const DB_STAT_CACHE_STORAGE_KEY = 'agy_hs_db_stat_cache_v1';
@@ -22,11 +22,22 @@ const POPOVER_ID = 'agy-harness-popover';
 const TOP_BTN_ID = 'agy-hs-global-summary-btn';
 const SUMMARY_BACKDROP_ID = 'agy-hs-summary-backdrop';
 const SUMMARY_MODAL_ID = 'agy-hs-summary-modal';
+const TREND_TOOLTIP_ID = 'agy-hs-trend-tooltip';
 
 /** 内存中最多保留完整原始 steps 数组的会话数量（LRU 超限自动释放大数组防内存膨胀） */
 const MAX_FULL_SESSION_CACHES = 8;
 /** 多分屏并行同步的最大并发会话数 */
 const MAX_CONCURRENT_CASCADE_SYNCS = 3;
+
+/** 纯本地自定义费用估算默认单价（单位：USD / 1M tokens；仅作本地参考，不代表官方账单） */
+const MIN_COST_RATE_PER_MILLION = 0;
+const MAX_COST_RATE_PER_MILLION = 1000;
+const DEFAULT_COST_RATES = Object.freeze({
+  uncachedInput: 1.25,
+  cacheRead: 0.125,
+  cacheWrite: 1.5,
+  output: 10
+});
 
 /** 默认用户可配置项（面向所有开源用户开箱即用，不含任何个人本地耦合） */
 const DEFAULT_USER_SETTINGS = Object.freeze({
@@ -40,7 +51,9 @@ const DEFAULT_USER_SETTINGS = Object.freeze({
   showContextPill: true,       // 底栏第 4 胶囊：上下文已用
   showContextTokensInPill: false, // 上下文胶囊附带简写 Token 用量（如 24.5% · 125.4K）
   showTurnBadges: true,        // 每轮 AI 回复底部用量与时间徽标
-  maskAccountIdentity: false   // 隐私保护模式（适配 v2.38 录屏/投屏，隐藏账号名称与邮箱）
+  maskAccountIdentity: false,  // 隐私保护模式（适配 v2.38 录屏/投屏，隐藏账号名称与邮箱）
+  enableCostEstimate: false,   // 可选纯本地自定义单价费用估算（默认关闭，不干扰原界面）
+  costRates: DEFAULT_COST_RATES
 });
 
 module.exports = {
@@ -59,7 +72,11 @@ module.exports = {
   TOP_BTN_ID,
   SUMMARY_BACKDROP_ID,
   SUMMARY_MODAL_ID,
+  TREND_TOOLTIP_ID,
   MAX_FULL_SESSION_CACHES,
   MAX_CONCURRENT_CASCADE_SYNCS,
+  MIN_COST_RATE_PER_MILLION,
+  MAX_COST_RATE_PER_MILLION,
+  DEFAULT_COST_RATES,
   DEFAULT_USER_SETTINGS
 };

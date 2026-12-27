@@ -30,6 +30,12 @@ const ICONS = {
   quota: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" class="agy-hs-icon"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.6v3.6l2.5 1.5"/></svg>`,
   // 子代理/协同图标
   subagent: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="3.5" r="1.8"/><circle cx="3.5" cy="12" r="1.8"/><circle cx="12.5" cy="12" r="1.8"/><path d="M8 5.3v2.5M8 7.8l-3.6 2.7M8 7.8l3.6 2.7"/></svg>`,
+  // 下载/导出图标
+  download: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6"/><path d="M5.2 7.2L8 10l2.8-2.8"/><path d="M2.5 11.2v1.3a1.2 1.2 0 0 0 1.2 1.2h8.6a1.2 1.2 0 0 0 1.2-1.2v-1.3"/></svg>`,
+  // 跳转会话图标
+  jump: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7.5 8.5"/></svg>`,
+  // 运行健康自检脉搏图标
+  activity: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 8.5h2.6l1.7-4.5 3 8 1.9-4.5h3.2"/></svg>`,
   // 环形进度图标（上下文使用与额度指示）
   ring(fraction) {
     const clamped = Math.max(0, Math.min(1, Number(fraction) || 0));

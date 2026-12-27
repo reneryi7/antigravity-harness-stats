@@ -5,6 +5,7 @@ const { getSettings } = require('../core/settings-store');
 const { formatCompactTokens, formatTimestampZh } = require('../core/formatters');
 const { ICONS } = require('../core/icons');
 const { extractTurnMatchHintFromFiber } = require('../services/pane-resolver');
+const { applyColorSchemeToRoot } = require('./theme-sync');
 const {
   createPillButton,
   isAnchorPopoverOpen,
@@ -64,6 +65,7 @@ function attachTurnBadgeToToolbar(toolbar, turnData, stats, cascadeId = '', isFa
     group.className = 'agy-hs-turn-group notranslate';
     group.setAttribute('translate', 'no');
     group.setAttribute('data-i18n-translated', 'skip');
+    applyColorSchemeToRoot(group);
 
     pill = createPillButton(`turn-${turnData.turnIndex}`);
     pill.classList.add('agy-hs-turn-pill');
@@ -193,6 +195,7 @@ function mountOrUpdateTurnBadgesForSinglePane(pane, stats, activeGroupsSet) {
           fallbackToolbar.className = 'agy-hs-fallback-toolbar notranslate';
           fallbackToolbar.setAttribute('translate', 'no');
           fallbackToolbar.setAttribute('data-i18n-translated', 'skip');
+          applyColorSchemeToRoot(fallbackToolbar);
           turnContainer.appendChild(fallbackToolbar);
         } else if (turnContainer.lastElementChild !== fallbackToolbar) {
           turnContainer.appendChild(fallbackToolbar);

@@ -1,6 +1,8 @@
 'use strict';
 
 const {
+  GLOBAL_CACHE_STORAGE_KEY,
+  DB_STAT_CACHE_STORAGE_KEY,
   USER_SETTINGS_STORAGE_KEY,
   SHARED_QUOTA_STORAGE_KEY,
   ACCOUNT_USAGE_STORAGE_KEY
@@ -53,11 +55,22 @@ function installCrossWindowSyncListener() {
 
   const onStorage = (e) => {
     if (appState.isDisposed || !e) return;
+    if (e.key === null) {
+      reloadSettingsFromStorage();
+      runtimeHooks.onAccountUsageStorageChanged?.();
+      runtimeHooks.onGlobalCacheStorageChanged?.(null);
+      runtimeHooks.onDbStatCacheStorageChanged?.(null);
+      return;
+    }
     if (e.key === USER_SETTINGS_STORAGE_KEY) {
       // reloadSettingsFromStorage 内部会触发 onSettingsChange 回调，自动同步默认周期并执行单次重绘
       reloadSettingsFromStorage();
     } else if (e.key === ACCOUNT_USAGE_STORAGE_KEY) {
       runtimeHooks.onAccountUsageStorageChanged?.();
+    } else if (e.key === GLOBAL_CACHE_STORAGE_KEY) {
+      runtimeHooks.onGlobalCacheStorageChanged?.(e.newValue ?? null);
+    } else if (e.key === DB_STAT_CACHE_STORAGE_KEY) {
+      runtimeHooks.onDbStatCacheStorageChanged?.(e.newValue ?? null);
     } else if (e.key === SHARED_QUOTA_STORAGE_KEY && e.newValue) {
       try {
         const parsed = JSON.parse(e.newValue);

@@ -48,14 +48,15 @@ const appState = {
   globalQuotaCache: {
     data: null,           // { groups: [], description: '', fetchedAt: 0 }
     fetchedAt: 0,
-    stale: true,
+    stale: false,         // 仅在产生新消耗 (markOfficialQuotaStale) 或显式强制刷新排队时置 true
     fetchingPromise: null,
     error: ''
   },
   discoverConvsCache: {
     list: null,
     fastMode: true,
-    fetchedAt: 0
+    fetchedAt: 0,
+    coveredLookbackStartMs: Infinity
   },
   globalSyncInFlight: null,
   summaryState: {
@@ -65,7 +66,13 @@ const appState = {
     customStartMs: summaryInitNow - 7 * 86400000,
     customEndMs: summaryInitNow,
     selectedDayKey: null,
+    drilldown: null, // null | { kind: 'hour' | 'day', key: string, label: string, startMs: number, endMs: number, source: 'trend' | 'heatmap' }
     trendMetric: 'tokens', // 'tokens' | 'calls' | 'cache'
+    trendBucketsCache: [],
+    trendUseHourly: true,
+    trendTooltipTimer: null,
+    trendTooltipOpen: false,
+    trendTooltipAnchorEl: null,
     accountFilterId: '',
     workspaceFilter: '',
     syncing: false,
@@ -75,7 +82,15 @@ const appState = {
     totalDiscovered: 0,
     copyTimer: null,
     copySuccess: false,
-    closeTimer: null
+    rowCopyTimer: null,
+    rowCopyConvId: '',
+    healthCopyTimer: null,
+    healthCopySuccess: false,
+    exportFeedbackTimers: { csv: null, json: null },
+    closeTimer: null,
+    clearCacheTimer: null,
+    openRaf: null,
+    lastTriggerEl: null
   }
 };
 
@@ -175,8 +190,11 @@ function setSessionCache(cascadeId, entry) {
 const runtimeHooks = {
   onQuotaStale: null,
   onQuotaUpdated: null,
+  onModelContextLimitsUpdated: null,
   onLiveAccountTokenDelta: null,
   onAccountUsageStorageChanged: null,
+  onGlobalCacheStorageChanged: null,
+  onDbStatCacheStorageChanged: null,
   onCascadeSyncedRender: null,
   onSettingsUpdatedRender: null,
   openSummaryModal: null,

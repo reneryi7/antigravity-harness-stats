@@ -12,6 +12,7 @@ const {
   MARKER_END,
   LOCAL_APPDATA,
   HARNESS_DATA_DIR,
+  appendRotatingLog,
   withPatchTxnLock,
   getAgPaths
 } = require('./constants-and-paths');
@@ -109,6 +110,8 @@ function buildMainProcessInjectionBlock() {
 
     const _resScriptPath = _path.join(process.resourcesPath || '', 'harness-stats.js');
     const _liveHubWcs = new Set();
+    const _wcInjectedState = new WeakMap();
+    const _scriptCache = { path: '', mtimeMs: -1, size: -1, code: '', fingerprint: '' };
     const _extVersion = ${JSON.stringify(EXT_VERSION)};
 
     function _resolveAppDataDir() {
@@ -178,21 +181,69 @@ function buildMainProcessInjectionBlock() {
       } catch {}
     }
 
-    function _loadHarnessScript() {
+    function _clearScriptCache() {
+      _scriptCache.path = '';
+      _scriptCache.mtimeMs = -1;
+      _scriptCache.size = -1;
+      _scriptCache.code = '';
+      _scriptCache.fingerprint = '';
+    }
+
+    function _loadHarnessScriptEntry() {
       try {
+        let targetPath = '';
         if (_resScriptPath && _fs.existsSync(_resScriptPath)) {
-          return _fs.readFileSync(_resScriptPath, 'utf8');
+          targetPath = _resScriptPath;
+        } else {
+          const backupScript = _path.join(_resolveAppDataDir(), 'harness-stats.js');
+          if (_fs.existsSync(backupScript)) {
+            targetPath = backupScript;
+          }
         }
-        const backupScript = _path.join(_resolveAppDataDir(), 'harness-stats.js');
-        if (_fs.existsSync(backupScript)) {
-          const code = _fs.readFileSync(backupScript, 'utf8');
+        if (!targetPath) {
+          _clearScriptCache();
+          return { code: '', fingerprint: '' };
+        }
+
+        const st = _fs.statSync(targetPath);
+        const mtimeMs = Number(st.mtimeMs) || 0;
+        const size = st.size || 0;
+        if (
+          _scriptCache.path === targetPath &&
+          _scriptCache.mtimeMs === mtimeMs &&
+          _scriptCache.size === size &&
+          _scriptCache.code
+        ) {
+          return { code: _scriptCache.code, fingerprint: _scriptCache.fingerprint };
+        }
+
+        const code = _fs.readFileSync(targetPath, 'utf8');
+        if (targetPath !== _resScriptPath && process.resourcesPath) {
           try {
-            if (process.resourcesPath) _fs.writeFileSync(_resScriptPath, code, 'utf8');
-          } catch {}
-          return code;
+            _fs.writeFileSync(_resScriptPath, code, 'utf8');
+            const syncedSt = _fs.statSync(_resScriptPath);
+            _scriptCache.path = _resScriptPath;
+            _scriptCache.mtimeMs = Number(syncedSt.mtimeMs) || 0;
+            _scriptCache.size = syncedSt.size || code.length;
+          } catch {
+            _scriptCache.path = targetPath;
+            _scriptCache.mtimeMs = mtimeMs;
+            _scriptCache.size = size;
+          }
+        } else {
+          _scriptCache.path = targetPath;
+          _scriptCache.mtimeMs = mtimeMs;
+          _scriptCache.size = size;
         }
+        _scriptCache.code = code;
+        _scriptCache.fingerprint = _extVersion + '|' + _scriptCache.size + '|' + String(_scriptCache.mtimeMs);
+        return { code: _scriptCache.code, fingerprint: _scriptCache.fingerprint };
       } catch {}
-      return '';
+      return { code: '', fingerprint: '' };
+    }
+
+    function _loadHarnessScript() {
+      return _loadHarnessScriptEntry().code;
     }
 
     function _isHubMainUrl(url) {
@@ -203,17 +254,32 @@ function buildMainProcessInjectionBlock() {
       try {
         if (!wc || wc.isDestroyed?.()) return;
         if (typeof wc.getType === 'function' && wc.getType() === 'webview') return;
-        if (!_isHubMainUrl(wc.getURL?.())) return;
-        const code = _loadHarnessScript();
-        if (code) {
-          const prefix = forceReload ? 'window.__AGY_HARNESS_STATS_FORCE_RELOAD__ = true;\\n' : '';
-          wc.executeJavaScript(prefix + code).catch(() => {});
+        const curUrl = typeof wc.getURL === 'function' ? wc.getURL() : '';
+        if (!_isHubMainUrl(curUrl)) return;
+        const entry = _loadHarnessScriptEntry();
+        if (!entry.code) return;
+
+        if (!forceReload) {
+          const prev = _wcInjectedState.get(wc);
+          if (prev && prev.url === curUrl && prev.fingerprint === entry.fingerprint) {
+            return;
+          }
         }
+
+        const stateRec = { url: curUrl, fingerprint: entry.fingerprint };
+        _wcInjectedState.set(wc, stateRec);
+        const prefix = forceReload ? 'window.__AGY_HARNESS_STATS_FORCE_RELOAD__ = true;\\n' : '';
+        Promise.resolve(wc.executeJavaScript(prefix + entry.code)).catch(() => {
+          if (_wcInjectedState.get(wc) === stateRec) {
+            _wcInjectedState.delete(wc);
+          }
+        });
       } catch {}
     }
 
     function _cleanupInWebContents(wc) {
       try {
+        _wcInjectedState.delete(wc);
         if (!wc || wc.isDestroyed?.()) return;
         if (!_isHubMainUrl(wc.getURL?.())) return;
         wc.executeJavaScript(
@@ -221,6 +287,15 @@ function buildMainProcessInjectionBlock() {
         ).catch(() => {});
       } catch {}
     }
+
+    // 共享给 dist/utils.js 通道复用内存脚本缓存与按 webContents 幂等去重状态
+    _el.__agyHarnessRuntime = {
+      loadScriptEntry: _loadHarnessScriptEntry,
+      injectIntoWebContents: _injectIntoWebContents,
+      resetWebContentsState: (wc) => {
+        if (wc) _wcInjectedState.delete(wc);
+      }
+    };
 
     if (_el.ipcMain && typeof _el.ipcMain.handle === 'function') {
       try {
@@ -237,12 +312,18 @@ function buildMainProcessInjectionBlock() {
           if (!contents || contents.__agyHarnessBound) return;
           contents.__agyHarnessBound = true;
           _liveHubWcs.add(contents);
-          contents.once?.('destroyed', () => _liveHubWcs.delete(contents));
+          contents.once?.('destroyed', () => {
+            _liveHubWcs.delete(contents);
+            _wcInjectedState.delete(contents);
+          });
           if (typeof contents.getMaxListeners === 'function' && typeof contents.setMaxListeners === 'function') {
             if (contents.getMaxListeners() > 0 && contents.getMaxListeners() < 30) {
               contents.setMaxListeners(30);
             }
           }
+          // 整页刷新/导航重载或渲染进程重建时清除当前文档的幂等去重标记
+          contents.on('did-start-loading', () => _wcInjectedState.delete(contents));
+          contents.on('render-process-gone', () => _wcInjectedState.delete(contents));
           contents.on('dom-ready', () => _injectIntoWebContents(contents, false));
           contents.on('did-finish-load', () => _injectIntoWebContents(contents, false));
           contents.on('did-navigate', () => _injectIntoWebContents(contents, false));
@@ -256,6 +337,7 @@ function buildMainProcessInjectionBlock() {
         _fs.watchFile(_resScriptPath, { persistent: false, interval: 1800 }, (curr, prev) => {
           try {
             if (curr.mtimeMs === prev.mtimeMs && curr.size === prev.size) return;
+            _clearScriptCache();
             if (curr.nlink === 0 || !_fs.existsSync(_resScriptPath)) {
               const backupScript = _path.join(_resolveAppDataDir(), 'harness-stats.js');
               if (!_fs.existsSync(backupScript)) {
@@ -276,25 +358,52 @@ function buildMainProcessInjectionBlock() {
       _cp.spawn = function(cmd, args, options) {
         try {
           if (Array.isArray(args) && args.includes('--updated')) {
+            const cmdStr = String(cmd || '').trim().replace(/^"+|"+$/g, '');
+            const isElevateTarget = (s) => /(?:^|[\\\\/])elevate(?:\\.exe)?$/i.test(String(s || '').trim().replace(/^"+|"+$/g, ''));
+            const isElevate = isElevateTarget(cmdStr) || args.some((a) => isElevateTarget(a));
+            // 识别到通过 elevate.exe 发起的提权更新（如 C:\\Program Files 目录）时，
+            // 严禁剥离提权链降级为普通权限 wscript.exe，直接放行原生提权更新器执行
+            if (isElevate) {
+              return _prevSpawn.call(this, cmd, args, options);
+            }
+
             const hsDir = _resolveAppDataDir();
             const hsRunner = _path.join(hsDir, 'update_runner.vbs');
-            const isElevate = typeof cmd === 'string' && /elevate\\.exe$/i.test(cmd);
-            const installerExe = isElevate ? String(args[0] || '') : String(cmd || '');
-            const rawArgs = isElevate ? args.slice(1) : args;
+            const installerExe = cmdStr;
+            const rawArgs = args;
 
             if (
               installerExe &&
-              !/wscript\\.exe$/i.test(String(cmd || '')) &&
+              !/wscript\\.exe$/i.test(cmdStr) &&
               _fs.existsSync(hsRunner) &&
               (_fs.existsSync(_path.join(process.env.SystemRoot || 'C:\\\\Windows', 'System32', 'vbscript.dll')) ||
                 _fs.existsSync(_path.join(process.env.SystemRoot || 'C:\\\\Windows', 'SysWOW64', 'vbscript.dll')))
             ) {
               const shouldRelaunch = rawArgs.includes('--force-run') || !rawArgs.includes('/S');
-              const extraArgs = rawArgs
-                .filter((a) => a !== '--updated' && a !== '--force-run' && a !== '/S' && !String(a).startsWith('/D='))
-                .map((a) => (String(a).includes(' ') && !String(a).startsWith('"') ? '"' + String(a) + '"' : String(a)))
-                .join(' ');
-              const taskContent = [installerExe, shouldRelaunch ? '1' : '0', extraArgs, '0', '0'].join('\\r\\n');
+              let customInstallDir = '';
+              const extraParts = [];
+              for (let i = 0; i < rawArgs.length; i++) {
+                const rawArg = String(rawArgs[i] || '');
+                const unquotedArg = rawArg.trim().replace(/^"+|"+$/g, '');
+                if (unquotedArg === '--updated' || unquotedArg === '--force-run' || unquotedArg === '/S') continue;
+                if (/^\\/D=/i.test(unquotedArg)) {
+                  customInstallDir = unquotedArg
+                    .slice(3)
+                    .trim()
+                    .replace(/^"+|"+$/g, '')
+                    .replace(/[\\r\\n]+/g, '');
+                  continue;
+                }
+                extraParts.push(
+                  rawArg.includes(' ') && !rawArg.startsWith('"') ? '"' + rawArg + '"' : rawArg
+                );
+              }
+              const extraArgs = extraParts.join(' ');
+              const taskLines = [installerExe, shouldRelaunch ? '1' : '0', extraArgs, '0', '0'];
+              if (customInstallDir) {
+                taskLines.push(customInstallDir);
+              }
+              const taskContent = taskLines.join('\\r\\n');
               _fs.writeFileSync(_path.join(hsDir, 'update_task.txt'), taskContent, 'utf8');
               const stFile = _path.join(hsDir, 'patched_state.txt');
               if (_fs.existsSync(stFile)) {
@@ -313,7 +422,7 @@ function buildMainProcessInjectionBlock() {
       };
     }
 
-    // Windows 平台启动时自检拉起后台自愈守护进程 (harness_guardian.vbs)
+    // Windows 平台启动时自检拉起后台自愈守护进程（有 VBS 拉起 harness_guardian.vbs，无 VBS 自动降级拉起 node-watcher.js）
     if (process.platform === 'win32') {
       setTimeout(() => {
         try {
@@ -324,26 +433,88 @@ function buildMainProcessInjectionBlock() {
           const hasVbsDll =
             _fs.existsSync(_path.join(sysRoot, 'System32', 'vbscript.dll')) ||
             _fs.existsSync(_path.join(sysRoot, 'SysWOW64', 'vbscript.dll'));
-          if (!hasVbsDll || !_fs.existsSync(vbsPath)) return;
-          let alive = false;
-          if (_fs.existsSync(lockPath)) {
-            try {
-              const fd = _fs.openSync(lockPath, 'r+');
-              _fs.closeSync(fd);
-            } catch (err) {
-              if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
-                alive = true;
+          if (hasVbsDll && _fs.existsSync(vbsPath)) {
+            let alive = false;
+            if (_fs.existsSync(lockPath)) {
+              try {
+                const fd = _fs.openSync(lockPath, 'r+');
+                _fs.closeSync(fd);
+              } catch (err) {
+                if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+                  alive = true;
+                }
               }
             }
+            if (!alive && _cp && typeof _cp.spawn === 'function') {
+              const ch = _cp.spawn('wscript.exe', ['//B', vbsPath], {
+                cwd: hsDir,
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true
+              });
+              if (ch && typeof ch.unref === 'function') ch.unref();
+            }
+            return;
           }
-          if (!alive && _cp && typeof _cp.spawn === 'function') {
-            const ch = _cp.spawn('wscript.exe', ['//B', vbsPath], {
-              cwd: hsDir,
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: true
-            });
-            if (ch && typeof ch.unref === 'function') ch.unref();
+
+          // Win11 24H2+ 无 VBS 降级闭环：主进程启动自检自动拉起原生 Node 守护 (daemon/node-watcher.js)
+          const watcherJs = _path.join(hsDir, 'daemon', 'node-watcher.js');
+          if (!_fs.existsSync(watcherJs) || !_cp || typeof _cp.spawn !== 'function') return;
+          const pidFile = _path.join(hsDir, 'node_watcher.pid');
+          let watcherAlive = false;
+          if (_fs.existsSync(pidFile)) {
+            try {
+              const pid = parseInt(_fs.readFileSync(pidFile, 'utf8').trim(), 10);
+              if (Number.isInteger(pid) && pid > 0) {
+                try {
+                  process.kill(pid, 0);
+                  watcherAlive = true;
+                } catch (kErr) {
+                  if (kErr && kErr.code === 'EPERM') watcherAlive = true;
+                }
+              }
+            } catch {}
+          }
+          if (!watcherAlive) {
+            let hostExe = '';
+            const nodeCands = [
+              _path.join(process.env.ProgramFiles || 'C:\\\\Program Files', 'nodejs', 'node.exe'),
+              _path.join(process.env.LOCALAPPDATA || '', 'Programs', 'nodejs', 'node.exe')
+            ];
+            for (const cand of nodeCands) {
+              if (cand && _fs.existsSync(cand)) {
+                hostExe = cand;
+                break;
+              }
+            }
+            if (!hostExe && process.env.PATH) {
+              for (const dir of String(process.env.PATH).split(';')) {
+                const trimmed = dir.trim().replace(/^"+|"+$/g, '');
+                if (!trimmed) continue;
+                const cand = _path.join(trimmed, 'node.exe');
+                if (_fs.existsSync(cand)) {
+                  hostExe = cand;
+                  break;
+                }
+              }
+            }
+            const spawnEnv = Object.assign({}, process.env);
+            if (hostExe) {
+              delete spawnEnv.ELECTRON_RUN_AS_NODE;
+            } else if (process.execPath) {
+              hostExe = process.execPath;
+              spawnEnv.ELECTRON_RUN_AS_NODE = '1';
+            }
+            if (hostExe) {
+              const ch = _cp.spawn(hostExe, [watcherJs], {
+                cwd: hsDir,
+                env: spawnEnv,
+                detached: true,
+                stdio: 'ignore',
+                windowsHide: true
+              });
+              if (ch && typeof ch.unref === 'function') ch.unref();
+            }
           }
         } catch {}
       }, 2400);
@@ -363,10 +534,15 @@ function buildUtilsInjectionSnippet(indent = '        ') {
 ${indent}{
 ${indent}    const __injectHarnessStatsWin = () => {
 ${indent}        try {
-${indent}            const _fs = require('fs');
-${indent}            const _path = require('path');
 ${indent}            const targetWc = typeof getHubWebContents === 'function' ? getHubWebContents(win) : win?.webContents;
 ${indent}            if (!targetWc || targetWc.isDestroyed?.()) return;
+${indent}            const _el = require('electron');
+${indent}            if (_el && _el.__agyHarnessRuntime && typeof _el.__agyHarnessRuntime.injectIntoWebContents === 'function') {
+${indent}                _el.__agyHarnessRuntime.injectIntoWebContents(targetWc, false);
+${indent}                return;
+${indent}            }
+${indent}            const _fs = require('fs');
+${indent}            const _path = require('path');
 ${indent}            const curUrl = typeof targetWc.getURL === 'function' ? targetWc.getURL() : '';
 ${indent}            if (!/^https?:\\/\\/(127\\.0\\.0\\.1|localhost)(?::\\d+)?(?:\\/|\\?|#|$)/i.test(curUrl || '')) return;
 ${indent}            let hsPath = _path.join(process.resourcesPath || '', 'harness-stats.js');
@@ -428,22 +604,94 @@ function syncPatchedResourcesToJunctionTarget(agPaths = getAgPaths()) {
 }
 
 function appendCoreAuditLog(msg) {
-  try {
-    if (!ofs.existsSync(HARNESS_DATA_DIR)) {
-      ofs.mkdirSync(HARNESS_DATA_DIR, { recursive: true });
+  appendRotatingLog(msg);
+}
+
+/**
+ * 在未命中默认 dist/main.js 锚点时，安全定位文件头序言结束位置：
+ * 完整保留 UTF-8 BOM、shebang (#!...)、前导注释以及 'use strict' / "use strict" 指令序言，
+ * 避免直接拼在偏移 0 处破坏 shebang 语法或令严格模式失效。
+ */
+function findSafeMainPrologueEnd(code) {
+  if (typeof code !== 'string' || code.length === 0) return 0;
+  const n = code.length;
+  let i = 0;
+
+  if (code.charCodeAt(0) === 0xfeff) {
+    i = 1;
+  }
+
+  // 保留文件首行 shebang (#!...)
+  if (code[i] === '#' && code[i + 1] === '!') {
+    while (i < n && code[i] !== '\n') i++;
+    if (i < n && code[i] === '\n') i++;
+  }
+
+  let safePos = i;
+  while (i < n) {
+    // 跳过空白
+    while (i < n && /[ \t\r\n]/.test(code[i])) i++;
+    if (i >= n) break;
+
+    // 跳过单行注释
+    if (code[i] === '/' && code[i + 1] === '/') {
+      i += 2;
+      while (i < n && code[i] !== '\n') i++;
+      if (i < n && code[i] === '\n') i++;
+      safePos = i;
+      continue;
     }
-    const logPath = path.join(HARNESS_DATA_DIR, 'auto_heal.log');
-    if (ofs.existsSync(logPath)) {
-      const st = ofs.statSync(logPath);
-      if (st.size > 256 * 1024) {
-        const buf = ofs.readFileSync(logPath);
-        const tail = buf.subarray(Math.max(0, buf.length - 128 * 1024));
-        const nlIdx = tail.indexOf(0x0a);
-        ofs.writeFileSync(logPath, nlIdx >= 0 ? tail.subarray(nlIdx + 1) : tail);
-      }
+
+    // 跳过块注释
+    if (code[i] === '/' && code[i + 1] === '*') {
+      const endComment = code.indexOf('*/', i + 2);
+      if (endComment === -1) break;
+      i = endComment + 2;
+      safePos = i;
+      continue;
     }
-    ofs.appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\r\n`, 'utf8');
-  } catch {}
+
+    // 跳过 'use strict'; / "use strict"; 等指令序言（完整兼容压缩单行 "use strict";const a=1; 与 ASI 换行写法）
+    const rest = code.slice(i);
+    const directiveMatch = rest.match(
+      /^(?:'use strict'|"use strict")[ \t]*(?:;[ \t]*(?:\r?\n)?|(?=[ \t]*(?:\r?\n|$|\/\/|\/\*)))/
+    );
+    if (directiveMatch) {
+      i += directiveMatch[0].length;
+      // 若为 ASI 写法且紧跟行尾换行，顺手跳过该换行符，保持钩子落在新行起始处
+      if (code[i] === '\r' && code[i + 1] === '\n') i += 2;
+      else if (code[i] === '\n') i += 1;
+      safePos = i;
+      continue;
+    }
+    break;
+  }
+
+  return safePos;
+}
+
+function insertMainHookSafely(cleanedMain, hookBlock = buildMainProcessInjectionBlock()) {
+  const mainAnchor = 'const electron_1 = require("electron");';
+  const anchorIdx = cleanedMain.indexOf(mainAnchor);
+  if (anchorIdx !== -1) {
+    const insertAt = anchorIdx + mainAnchor.length;
+    const tailAfterAnchor = cleanedMain.slice(insertAt).replace(/^(?:[ \t]*\r?\n)*/, '\n');
+    return {
+      code: cleanedMain.slice(0, insertAt) + hookBlock + tailAfterAnchor,
+      matchedDefaultAnchor: true
+    };
+  }
+
+  const insertAt = findSafeMainPrologueEnd(cleanedMain);
+  const head = cleanedMain.slice(0, insertAt).replace(/[ \t]*$/, '');
+  const tail = cleanedMain.slice(insertAt).replace(/^(?:[ \t]*\r?\n)*/, '');
+  const trimmedHook = hookBlock.replace(/^\r?\n+/, '');
+  const prefixSep = head.length === 0 ? '' : head.endsWith('\n') ? '' : '\n';
+  const suffixSep = tail.length > 0 ? '\n' : '';
+  return {
+    code: head + prefixSep + trimmedHook + suffixSep + tail,
+    matchedDefaultAnchor: false
+  };
 }
 
 function syncHarnessStateFiles(asarPath) {
@@ -539,22 +787,23 @@ function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths(), options = 
       modifiedMap.set('dist/preload.js', nextPreload);
     }
 
-    // 3b. 注入 dist/main.js
+    // 3b. 注入 dist/main.js（未命中默认锚点时保留 shebang 与 'use strict' 序言后安全插入）
+    const warnings = [];
+    let mainAnchorFallback = false;
+    let utilsAnchorMatched = false;
+
     const rawMain = readAsarEntryText(sourceBuf, parsed, 'dist/main.js');
     if (rawMain) {
-      let cleanedMain = stripHarnessBlock(rawMain);
-      const mainAnchor = 'const electron_1 = require("electron");';
-      const anchorIdx = cleanedMain.indexOf(mainAnchor);
-      if (anchorIdx !== -1) {
-        const insertAt = anchorIdx + mainAnchor.length;
-        const tailAfterAnchor = cleanedMain.slice(insertAt).replace(/^(?:[ \t]*\r?\n)*/, '\n');
-        cleanedMain =
-          cleanedMain.slice(0, insertAt) + buildMainProcessInjectionBlock() + tailAfterAnchor;
-      } else {
-        cleanedMain = buildMainProcessInjectionBlock() + '\n' + cleanedMain;
+      const cleanedMain = stripHarnessBlock(rawMain);
+      const inserted = insertMainHookSafely(cleanedMain, buildMainProcessInjectionBlock());
+      mainAnchorFallback = !inserted.matchedDefaultAnchor;
+      if (mainAnchorFallback) {
+        warnings.push(
+          'dist/main.js 未命中默认 electron_1 锚点，已启用安全序言后置插入模式（保留 shebang 与 strict 模式）'
+        );
       }
-      if (cleanedMain !== rawMain) {
-        modifiedMap.set('dist/main.js', cleanedMain);
+      if (inserted.code !== rawMain) {
+        modifiedMap.set('dist/main.js', inserted.code);
       }
     }
 
@@ -565,6 +814,7 @@ function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths(), options = 
       const utilsAnchorRe = /([ \t]*)(?:await|void)\s+win\.loadURL\([^;\r\n]+\);/;
       const match = utilsAnchorRe.exec(cleanedUtils);
       if (match) {
+        utilsAnchorMatched = true;
         const indent = match[1] || '        ';
         const insertAt = match.index + match[0].length;
         const tailAfterAnchor = cleanedUtils.slice(insertAt).replace(/^(?:[ \t]*\r?\n)*/, '\n');
@@ -573,7 +823,15 @@ function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths(), options = 
         if (cleanedUtils !== rawUtils) {
           modifiedMap.set('dist/utils.js', cleanedUtils);
         }
+      } else {
+        warnings.push(
+          'dist/utils.js 未命中 win.loadURL 注入锚点，已跳过通道 3 并由 dist/preload.js + dist/main.js 双通道接管'
+        );
       }
+    } else {
+      warnings.push(
+        'app.asar 中未找到 dist/utils.js，已跳过通道 3 并由 dist/preload.js + dist/main.js 双通道接管'
+      );
     }
 
     let asarModified = false;
@@ -594,13 +852,18 @@ function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths(), options = 
     }
     syncZhPatchStateIfPresent(agPaths.asarPath);
 
-    // 5. 若被外部伴生补丁直接回调触发，追加审计日志消除黑盒排查盲区
-    if (asarModified && !options.skipAuditLog) {
-      const sourceTag = options.auditSource || (process.env.ANTIGRAVITY_COMPANION_CALL === '1' ? '伴生协同' : null);
-      if (sourceTag) {
-        appendCoreAuditLog(
-          `[${sourceTag}] 已完成 app.asar 三通道扩展注入 (v${preInfo.version || '未知'}, size=${finalAsarSize})`
-        );
+    // 5. 记录注入锚点告警与伴生协同审计日志，消除黑盒排查盲区
+    if (!options.skipAuditLog) {
+      for (const warnMsg of warnings) {
+        appendCoreAuditLog(`[注入告警] ${warnMsg} (v${preInfo.version || '未知'})`);
+      }
+      if (asarModified) {
+        const sourceTag = options.auditSource || (process.env.ANTIGRAVITY_COMPANION_CALL === '1' ? '伴生协同' : null);
+        if (sourceTag) {
+          appendCoreAuditLog(
+            `[${sourceTag}] 已完成 app.asar 三通道扩展注入 (v${preInfo.version || '未知'}, size=${finalAsarSize})`
+          );
+        }
       }
     }
 
@@ -617,6 +880,9 @@ function injectHarnessIntoAsar(extSourceCode, agPaths = getAgPaths(), options = 
       hadMainHookBefore,
       asarModified,
       scriptUpdated,
+      mainAnchorFallback,
+      utilsAnchorMatched,
+      warnings,
       runningWhileModified: asarModified && isAgRunning(agPaths)
     };
   });
@@ -663,6 +929,8 @@ function removeHarnessFromAsar(agPaths = getAgPaths()) {
 
 module.exports = {
   stripHarnessBlock,
+  findSafeMainPrologueEnd,
+  insertMainHookSafely,
   buildPreloadInjectionBlock,
   buildMainProcessInjectionBlock,
   buildUtilsInjectionSnippet,

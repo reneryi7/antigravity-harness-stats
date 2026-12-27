@@ -4,6 +4,7 @@ const { TOP_BTN_ID } = require('../core/constants');
 const { appState, runtimeHooks } = require('../core/state');
 const { getSettings } = require('../core/settings-store');
 const { ICONS } = require('../core/icons');
+const { applyColorSchemeToRoot } = require('./theme-sync');
 
 let lastTopBtnEl = null;
 let lastTopBtnCheckAt = 0;
@@ -270,6 +271,7 @@ function mountOrUpdateTopSummaryButton(forceGeometry = false) {
   btn.classList.toggle('agy-hs-top-btn-compact', !!isCompact);
   btn.classList.toggle('agy-hs-top-btn-active', !!summaryState.open);
   btn.setAttribute('aria-expanded', summaryState.open ? 'true' : 'false');
+  applyColorSchemeToRoot(btn);
 
   if (target.mode === 'header-fallback') {
     const rightClusterW = rightCluster?.outer ? Math.ceil(rightCluster.outer.getBoundingClientRect().width) : 44;

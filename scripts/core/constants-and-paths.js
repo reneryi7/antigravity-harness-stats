@@ -41,6 +41,50 @@ const PATCH_TXN_LOCK_FILE = path.join(os.tmpdir(), 'antigravity_patch_txn.lock')
 const LIVE_MAIN_HOOK_FILE = path.join(HARNESS_DATA_DIR, 'live_main_hook.json');
 const ZH_LIVE_MAIN_HOOK_FILE = path.join(ZH_PATCH_DATA_DIR, 'live_main_hook.json');
 const SHARED_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'antigravity_patch_relaunch_guard.json');
+const DEFAULT_AUDIT_LOG_FILE = path.join(HARNESS_DATA_DIR, 'auto_heal.log');
+const MAX_LOG_BYTES = 256 * 1024; // 256 KB 自动轮转上限
+const KEEP_LOG_BYTES = 128 * 1024;
+
+/**
+ * 统一自动轮转日志写入器（超过 maxBytes 自动按行边界截断保留尾部 keepBytes）
+ * 消除 core/asar-injector 与 daemon/state-sync 两处重复实现
+ */
+function appendRotatingLog(msg, options = {}) {
+  const fsApi = options._fs || ofs;
+  const logPath = options.logPath || DEFAULT_AUDIT_LOG_FILE;
+  const maxBytes =
+    Number.isFinite(Number(options.maxBytes)) && Number(options.maxBytes) > 0
+      ? Number(options.maxBytes)
+      : MAX_LOG_BYTES;
+  const keepBytes =
+    Number.isFinite(Number(options.keepBytes)) && Number(options.keepBytes) > 0
+      ? Math.min(maxBytes, Number(options.keepBytes))
+      : Math.min(maxBytes, KEEP_LOG_BYTES);
+
+  try {
+    const dir = path.dirname(logPath);
+    if (dir && !fsApi.existsSync(dir)) {
+      fsApi.mkdirSync(dir, { recursive: true });
+    }
+    if (fsApi.existsSync(logPath)) {
+      try {
+        const st = fsApi.statSync(logPath);
+        if (st.size > maxBytes) {
+          const buf = fsApi.readFileSync(logPath);
+          const tail = buf.subarray(Math.max(0, buf.length - keepBytes));
+          const nlIdx = tail.indexOf(0x0a);
+          const cleanTail = nlIdx >= 0 ? tail.subarray(nlIdx + 1) : tail;
+          fsApi.writeFileSync(logPath, cleanTail);
+        }
+      } catch {}
+    }
+    const line = `[${new Date().toISOString()}] ${msg}\r\n`;
+    fsApi.appendFileSync(logPath, line, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** 单一版本号来源：自动从仓库 package.json 或持久化目录 version.txt 读取 */
 function resolveExtVersion() {
@@ -66,7 +110,7 @@ function resolveExtVersion() {
       if (v) return v;
     }
   } catch {}
-  return '1.7.0';
+  return '1.8.0';
 }
 
 const EXT_VERSION = resolveExtVersion();
@@ -81,60 +125,186 @@ function sleepSync(ms) {
   }
 }
 
+function getPatchTxnDepthMap() {
+  if (!(globalThis.__agPatchTxnDepthMap instanceof Map)) {
+    globalThis.__agPatchTxnDepthMap = new Map();
+  }
+  return globalThis.__agPatchTxnDepthMap;
+}
+
 /**
  * 跨项目（HarnessStats <-> 本地中文汉化补丁）共享事务互斥锁，
- * 支持同进程可重入计数与过期死锁（>35s）自动清理。
+ * 支持同进程可重入计数与过期死锁（>35s）自动清理；
+ * 获取锁超时或发生 I/O 异常时严格抛错中止，严禁无锁裸奔执行 fn()。
  */
-function withPatchTxnLock(fn, timeoutMs = 15000) {
-  if ((globalThis.__agPatchTxnDepth || 0) > 0) {
-    globalThis.__agPatchTxnDepth++;
+function withPatchTxnLock(fn, timeoutOrOptions = 15000) {
+  if (typeof fn !== 'function') {
+    throw new TypeError('withPatchTxnLock requires a callback function');
+  }
+  const opts =
+    typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null
+      ? timeoutOrOptions
+      : { timeoutMs: timeoutOrOptions };
+  const timeoutMs =
+    opts.timeoutMs !== undefined && opts.timeoutMs !== null && Number.isFinite(Number(opts.timeoutMs))
+      ? Math.max(0, Number(opts.timeoutMs))
+      : 15000;
+  const staleMs =
+    opts.staleMs !== undefined && opts.staleMs !== null && Number.isFinite(Number(opts.staleMs))
+      ? Math.max(0, Number(opts.staleMs))
+      : 35000;
+  const pollMs =
+    opts.pollMs !== undefined && opts.pollMs !== null && Number.isFinite(Number(opts.pollMs))
+      ? Math.max(1, Number(opts.pollMs))
+      : 45;
+  const lockFile = opts.lockFile || PATCH_TXN_LOCK_FILE;
+  const fsApi = opts._fs || ofs;
+  const isDefaultLock = path.resolve(lockFile) === path.resolve(PATCH_TXN_LOCK_FILE);
+  const lockKey = path.resolve(lockFile).toLowerCase();
+  const depthMap = getPatchTxnDepthMap();
+  const curDepth =
+    depthMap.get(lockKey) || (isDefaultLock ? globalThis.__agPatchTxnDepth || 0 : 0);
+
+  if (curDepth > 0) {
+    const nextDepth = curDepth + 1;
+    depthMap.set(lockKey, nextDepth);
+    if (isDefaultLock) globalThis.__agPatchTxnDepth = nextDepth;
     try {
       return fn();
     } finally {
-      globalThis.__agPatchTxnDepth--;
+      const restored = nextDepth - 1;
+      if (restored <= 0) depthMap.delete(lockKey);
+      else depthMap.set(lockKey, restored);
+      if (isDefaultLock) globalThis.__agPatchTxnDepth = restored;
     }
   }
+
   const deadline = Date.now() + timeoutMs;
+  const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   let acquired = false;
-  while (Date.now() < deadline) {
+  let fatalLockErr = null;
+  let attempts = 0;
+  let retryAfterClear = false;
+  let staleRetries = 0;
+
+  while (attempts === 0 || retryAfterClear || Date.now() < deadline) {
+    attempts++;
+    retryAfterClear = false;
+    let fd = null;
+    let createdFile = false;
     try {
-      const fd = ofs.openSync(PATCH_TXN_LOCK_FILE, 'wx');
-      try {
-        ofs.writeFileSync(
-          fd,
-          JSON.stringify({ pid: process.pid, ts: Date.now(), owner: 'harness' }),
-          'utf8'
-        );
-      } finally {
-        ofs.closeSync(fd);
-      }
+      fd = fsApi.openSync(lockFile, 'wx');
+      createdFile = true;
+      fsApi.writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, ts: Date.now(), owner: 'harness', token: lockToken }),
+        'utf8'
+      );
+      fsApi.closeSync(fd);
+      fd = null;
       acquired = true;
       break;
     } catch (err) {
-      if (err && err.code === 'EEXIST') {
+      if (fd !== null) {
         try {
-          const st = ofs.statSync(PATCH_TXN_LOCK_FILE);
-          if (Date.now() - st.mtimeMs > 35000) {
-            ofs.unlinkSync(PATCH_TXN_LOCK_FILE);
-            continue;
-          }
+          fsApi.closeSync(fd);
         } catch {}
-        sleepSync(45);
+        fd = null;
+      }
+      if (createdFile) {
+        try {
+          fsApi.unlinkSync(lockFile);
+        } catch {}
+        fatalLockErr = err;
+        break;
+      }
+      if (err && err.code === 'EEXIST') {
+        let clearedStale = false;
+        try {
+          const st = fsApi.statSync(lockFile);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            try {
+              fsApi.unlinkSync(lockFile);
+              clearedStale = true;
+            } catch (unlinkErr) {
+              if (unlinkErr && unlinkErr.code === 'ENOENT') {
+                clearedStale = true;
+              }
+            }
+          }
+        } catch (statErr) {
+          if (statErr && statErr.code === 'ENOENT') {
+            clearedStale = true;
+          }
+        }
+        if (clearedStale) {
+          if (staleRetries < 3) {
+            staleRetries++;
+            retryAfterClear = true;
+          }
+          continue;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        sleepSync(Math.min(pollMs, remaining));
       } else {
+        fatalLockErr = err || new Error('unknown lock open error');
         break;
       }
     }
   }
-  globalThis.__agPatchTxnDepth = 1;
+
+  if (fatalLockErr) {
+    const wrapped = new Error(
+      `无法获取跨进程补丁事务锁 (${lockFile}): ${fatalLockErr.code || fatalLockErr.message}`
+    );
+    wrapped.code = 'EPATCH_TXN_LOCK_FAILED';
+    wrapped.lockFile = lockFile;
+    wrapped.cause = fatalLockErr;
+    throw wrapped;
+  }
+
+  if (!acquired) {
+    let holderDesc = '';
+    try {
+      const raw = fsApi.readFileSync(lockFile, 'utf8').trim();
+      if (raw) holderDesc = ` (holder=${raw.slice(0, 120)})`;
+    } catch {}
+    const timeoutErr = new Error(
+      `等待跨进程补丁事务锁超时 (${timeoutMs}ms, ${lockFile})${holderDesc}，已安全中止`
+    );
+    timeoutErr.code = 'EPATCH_TXN_LOCK_TIMEOUT';
+    timeoutErr.lockFile = lockFile;
+    timeoutErr.timeoutMs = timeoutMs;
+    throw timeoutErr;
+  }
+
+  depthMap.set(lockKey, 1);
+  if (isDefaultLock) globalThis.__agPatchTxnDepth = 1;
   try {
     return fn();
   } finally {
-    globalThis.__agPatchTxnDepth = 0;
-    if (acquired) {
+    depthMap.delete(lockKey);
+    if (isDefaultLock) globalThis.__agPatchTxnDepth = 0;
+    try {
+      let shouldUnlink = true;
       try {
-        ofs.unlinkSync(PATCH_TXN_LOCK_FILE);
-      } catch {}
-    }
+        const curRaw = fsApi.readFileSync(lockFile, 'utf8').trim();
+        if (curRaw) {
+          const curObj = JSON.parse(curRaw);
+          if (curObj && curObj.token && curObj.token !== lockToken) {
+            shouldUnlink = false;
+          }
+        }
+      } catch (readErr) {
+        if (readErr && readErr.code === 'ENOENT') {
+          shouldUnlink = false;
+        }
+      }
+      if (shouldUnlink) {
+        fsApi.unlinkSync(lockFile);
+      }
+    } catch {}
   }
 }
 
@@ -326,6 +496,10 @@ module.exports = {
   LIVE_MAIN_HOOK_FILE,
   ZH_LIVE_MAIN_HOOK_FILE,
   SHARED_RELAUNCH_GUARD_FILE,
+  DEFAULT_AUDIT_LOG_FILE,
+  MAX_LOG_BYTES,
+  KEEP_LOG_BYTES,
+  appendRotatingLog,
   sleepSync,
   withPatchTxnLock,
   hasValidAsarAtInstallDir,

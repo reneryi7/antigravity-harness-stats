@@ -6,17 +6,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const CSS_ORDER = require('./css-order');
 
-const CSS_FILES = [
-  'base.css',
-  'popover.css',
-  'top-button.css',
-  'summary-modal.css',
-  'summary-charts.css',
-  'settings-panel.css'
-];
-
-module.exports = CSS_FILES.map((file) => {
+module.exports = CSS_ORDER.map((file) => {
   try {
     return fs.readFileSync(path.join(__dirname, file), 'utf8');
   } catch {

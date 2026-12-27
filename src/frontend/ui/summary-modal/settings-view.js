@@ -1,30 +1,68 @@
 'use strict';
 
-const { EXT_VERSION } = require('../../core/constants');
+const {
+  EXT_VERSION,
+  MIN_COST_RATE_PER_MILLION,
+  MAX_COST_RATE_PER_MILLION
+} = require('../../core/constants');
+const { appState } = require('../../core/state');
 const { getSettings } = require('../../core/settings-store');
 const { loadGlobalIndexCache } = require('../../engines/global-usage');
 const { escapeHtmlAttr } = require('../../core/formatters');
+const {
+  collectHealthDiagnosticsSnapshot,
+  renderHealthCardInnerHtml
+} = require('./health-diagnostics');
 
 function renderSwitchItemHtml(key, title, desc, checked) {
+  const safeKey = escapeHtmlAttr(key);
+  const labelId = `agy-hs-set-lbl-${safeKey}`;
   return `
     <div class="agy-hs-set-row">
       <div class="agy-hs-set-info">
-        <span class="agy-hs-set-name">${escapeHtmlAttr(title)}</span>
+        <span id="${labelId}" class="agy-hs-set-name">${escapeHtmlAttr(title)}</span>
         <span class="agy-hs-set-desc">${escapeHtmlAttr(desc)}</span>
       </div>
-      <button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" class="agy-hs-switch ${checked ? 'on' : ''}" data-hs-setting-toggle="${escapeHtmlAttr(key)}"></button>
+      <button type="button" role="switch" aria-checked="${checked ? 'true' : 'false'}" aria-labelledby="${labelId}" class="agy-hs-switch ${checked ? 'on' : ''}" data-hs-setting-toggle="${safeKey}"></button>
+    </div>
+  `;
+}
+
+function renderCostRateFieldHtml(rateKey, labelText, value) {
+  const safeKey = escapeHtmlAttr(rateKey);
+  const inputId = `agy-hs-cost-rate-${safeKey}`;
+  return `
+    <div class="agy-hs-cost-field">
+      <label class="agy-hs-cost-field-lbl" for="${inputId}">${escapeHtmlAttr(labelText)}</label>
+      <div class="agy-hs-cost-input-wrap">
+        <span class="agy-hs-cost-unit-prefix" aria-hidden="true">$</span>
+        <input
+          id="${inputId}"
+          type="number"
+          class="agy-hs-num-input"
+          min="${MIN_COST_RATE_PER_MILLION}"
+          max="${MAX_COST_RATE_PER_MILLION}"
+          step="0.001"
+          inputmode="decimal"
+          data-hs-cost-rate="${safeKey}"
+          aria-describedby="agy-hs-cost-rate-hint"
+          value="${escapeHtmlAttr(String(value))}"
+        />
+        <span class="agy-hs-cost-unit-suffix" aria-hidden="true">/1M</span>
+      </div>
     </div>
   `;
 }
 
 /**
- * 渲染软件内可视化「⚙️ 扩展设置」视图
+ * 渲染软件内可视化「⚙️ 扩展设置」视图（含纯本地费用估算单价表单与运行健康自检卡片）
  */
 function renderSettingsViewHtml() {
   const s = getSettings();
   const indexedCount = Object.keys(loadGlobalIndexCache().convs || {}).length;
   const hasZhCompanion =
     typeof window !== 'undefined' && typeof window.__agyTranslateString === 'function';
+  const healthSnap = collectHealthDiagnosticsSnapshot();
 
   const presetOptions = [
     { val: '24h', label: '最近 24h' },
@@ -37,6 +75,8 @@ function renderSettingsViewHtml() {
     { val: 20, label: '20.0%' },
     { val: 30, label: '30.0%' }
   ];
+
+  const rates = s.costRates || {};
 
   return `
     <div class="agy-hs-settings-wrap">
@@ -56,7 +96,7 @@ function renderSettingsViewHtml() {
                 ${presetOptions
                   .map(
                     (opt) =>
-                      `<button type="button" class="agy-hs-seg-btn ${s.defaultSummaryPreset === opt.val ? 'active' : ''}" data-hs-setting-preset="${opt.val}">${opt.label}</button>`
+                      `<button type="button" class="agy-hs-seg-btn ${s.defaultSummaryPreset === opt.val ? 'active' : ''}" aria-pressed="${s.defaultSummaryPreset === opt.val ? 'true' : 'false'}" data-hs-setting-preset="${opt.val}">${opt.label}</button>`
                   )
                   .join('')}
               </div>
@@ -71,7 +111,7 @@ function renderSettingsViewHtml() {
                 ${warnOptions
                   .map(
                     (opt) =>
-                      `<button type="button" class="agy-hs-seg-btn ${s.quotaWarnThreshold === opt.val ? 'active' : ''}" data-hs-setting-warn="${opt.val}">${opt.label}</button>`
+                      `<button type="button" class="agy-hs-seg-btn ${s.quotaWarnThreshold === opt.val ? 'active' : ''}" aria-pressed="${s.quotaWarnThreshold === opt.val ? 'true' : 'false'}" data-hs-setting-warn="${opt.val}">${opt.label}</button>`
                   )
                   .join('')}
               </div>
@@ -80,9 +120,30 @@ function renderSettingsViewHtml() {
             ${renderSwitchItemHtml(
               'maskAccountIdentity',
               '隐私保护模式（隐藏账号名称与邮箱）',
-              '适配 Antigravity v2.38 录屏与投屏场景，开启后在配额浮窗中自动隐藏当前登录账号的名称与邮箱',
+              '适配 Antigravity v2.38 录屏与投屏场景，开启后在配额浮窗、导出报表与诊断摘要中隐藏账号身份',
               s.maskAccountIdentity
             )}
+
+            <div class="agy-hs-set-divider" aria-hidden="true"></div>
+
+            ${renderSwitchItemHtml(
+              'enableCostEstimate',
+              '开启纯本地费用估算（默认关闭）',
+              '仅按下方本地自定义单价 ($/1M tokens) 在看板 KPI 与模型分布中展示本地参考估算，不代表官方账单',
+              s.enableCostEstimate
+            )}
+
+            <div class="agy-hs-cost-form" data-hs-cost-form="1"${s.enableCostEstimate ? '' : ' hidden'}>
+              <p id="agy-hs-cost-rate-hint" class="agy-hs-cost-form-hint">
+                纯本地持久化单价（单位 $/1M tokens，有效范围 ${MIN_COST_RATE_PER_MILLION} ~ ${MAX_COST_RATE_PER_MILLION}），修改即时生效且保留焦点
+              </p>
+              <div class="agy-hs-cost-fields-grid">
+                ${renderCostRateFieldHtml('uncachedInput', '未命中输入', rates.uncachedInput)}
+                ${renderCostRateFieldHtml('cacheRead', '缓存读取', rates.cacheRead)}
+                ${renderCostRateFieldHtml('cacheWrite', '缓存写入', rates.cacheWrite)}
+                ${renderCostRateFieldHtml('output', '输出 Token', rates.output)}
+              </div>
+            </div>
           </div>
         </section>
 
@@ -144,10 +205,17 @@ function renderSettingsViewHtml() {
         </section>
       </div>
 
+      <section class="agy-hs-set-card agy-hs-health-card" data-hs-health-card="1" aria-label="扩展运行健康自检">
+        ${renderHealthCardInnerHtml(healthSnap, {
+          copySuccess: appState.summaryState.healthCopySuccess,
+          maskAccountIdentity: s.maskAccountIdentity
+        })}
+      </section>
+
       <div class="agy-hs-set-footer">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <span class="agy-hs-pill-tag">扩展版本 <strong>v${escapeHtmlAttr(EXT_VERSION)}</strong></span>
-          <span class="agy-hs-pill-tag">本地索引缓存 <strong>${indexedCount}</strong> 个会话</span>
+          <span class="agy-hs-pill-tag">本地索引缓存 <strong data-hs-indexed-count="1">${indexedCount}</strong> 个会话</span>
           <span class="agy-hs-pill-tag">${hasZhCompanion ? '✓ 已与本地中文汉化补丁无损协同' : '独立原生运行模式'}</span>
         </div>
         <div class="agy-hs-set-actions">
