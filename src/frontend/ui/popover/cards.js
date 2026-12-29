@@ -9,6 +9,7 @@ const {
   formatTps1,
   formatDurationZh,
   formatLatencySec,
+  formatRangeTimeCompact,
   escapeHtmlAttr
 } = require('../../core/formatters');
 const { ICONS } = require('../../core/icons');
@@ -139,29 +140,102 @@ function renderToolBreakdownItemsHtml(tools = []) {
     .join('');
 }
 
-function renderQuotaUsageMetricCardHtml(title, winStats, accentClass) {
+function formatClockHm(tsMs) {
+  const d = new Date(tsMs);
+  if (isNaN(d.getTime())) return '';
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatDateMd(tsMs) {
+  const d = new Date(tsMs);
+  if (isNaN(d.getTime())) return '';
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** 格式化卡片内紧凑周期起止时间标签 */
+function formatCompactCycleRange(winStats, isWeekly = false) {
+  if (!winStats?.fromOfficialWindow || !winStats.cycleStartMs || !winStats.cycleEndMs) {
+    return isWeekly ? '滚动近 7 天' : '滚动近 5 小时';
+  }
+  if (isWeekly) {
+    return `${formatDateMd(winStats.cycleStartMs)} → ${formatRangeTimeCompact(winStats.cycleEndMs)}`;
+  }
+  const sDate = formatDateMd(winStats.cycleStartMs);
+  const eDate = formatDateMd(winStats.cycleEndMs);
+  if (sDate === eDate) {
+    return `${formatClockHm(winStats.cycleStartMs)} → ${formatClockHm(winStats.cycleEndMs)}`;
+  }
+  return `${formatClockHm(winStats.cycleStartMs)} → ${eDate} ${formatClockHm(winStats.cycleEndMs)}`;
+}
+
+function renderQuotaUsageMetricCardHtml(title, winStats, accentClass, isWeekly = false) {
   const tok = winStats?.totalTokens || 0;
+  const activeTok =
+    winStats?.activeTokens ??
+    (winStats?.uncachedInputTokens || 0) +
+      (winStats?.cacheCreationTokens || 0) +
+      (winStats?.outputTokens || 0);
   const calls = winStats?.calls || 0;
   const hitRate = winStats?.cacheHitRate || 0;
   const hitText = tok > 0 ? formatPercent1(hitRate) : '--';
   const hitBarW = tok > 0 ? Math.max(2, Math.min(100, hitRate)).toFixed(1) : '0.0';
   const totalIn = winStats?.totalInputTokens || 0;
   const outTok = winStats?.outputTokens || 0;
+  const rangeLabel = formatCompactCycleRange(winStats, isWeekly);
+  const fullRangeText =
+    winStats?.fromOfficialWindow && winStats.cycleStartMs && winStats.cycleEndMs
+      ? `${formatRangeTimeCompact(winStats.cycleStartMs)} ~ ${formatRangeTimeCompact(winStats.cycleEndMs)}`
+      : isWeekly
+        ? '滚动近 7 天'
+        : '滚动近 5 小时';
 
-  const tip =
-    tok > 0
-      ? `${title}\n总计: ${formatExactNumber(tok)} tok (${calls} 次请求)\n缓存命中率: ${formatPercent1(hitRate)}\n未缓存输入: ${formatExactNumber(winStats.uncachedInputTokens || 0)} · 缓存读取: ${formatExactNumber(winStats.cacheReadTokens || 0)}${winStats.cacheCreationTokens > 0 ? ` · 缓存写入: ${formatExactNumber(winStats.cacheCreationTokens)}` : ''}\n输出: ${formatExactNumber(outTok)}${winStats.thinkingOutputTokens > 0 ? ` (含思考 ${formatExactNumber(winStats.thinkingOutputTokens)})` : ''}`
-      : `${title}内当前账号暂无消耗记录`;
+  const tipLines = [`${title} (${fullRangeText})`];
+  if (tok > 0) {
+    tipLines.push(`总消耗: ${formatExactNumber(tok)} tok (${calls} 次请求)`);
+    tipLines.push(`有效净耗 (不含缓存读): ${formatExactNumber(activeTok)} tok`);
+    tipLines.push(`缓存命中率: ${formatPercent1(hitRate)}`);
+    tipLines.push(
+      `未缓存输入: ${formatExactNumber(winStats.uncachedInputTokens || 0)} · 缓存读取: ${formatExactNumber(winStats.cacheReadTokens || 0)}${winStats.cacheCreationTokens > 0 ? ` · 缓存写入: ${formatExactNumber(winStats.cacheCreationTokens)}` : ''}`
+    );
+    tipLines.push(
+      `输出: ${formatExactNumber(outTok)}${winStats.thinkingOutputTokens > 0 ? ` (含思考 ${formatExactNumber(winStats.thinkingOutputTokens)})` : ''}`
+    );
+  } else {
+    tipLines.push('当前账号在本周期内暂无消耗记录');
+  }
+  if (winStats?.trackingPartial && winStats.trackingSinceMs) {
+    tipLines.push(`账号独立追踪起点: ${formatRangeTimeCompact(winStats.trackingSinceMs)}（已自动隔离此前未归因历史）`);
+  }
+  if (winStats?.postRefill) {
+    const pr = winStats.postRefill;
+    tipLines.push(
+      `中途重置后 (${formatRangeTimeCompact(pr.refilledAt)} 起): ${formatExactNumber(pr.totalTokens || 0)} tok / 净耗 ${formatExactNumber(pr.activeTokens || 0)} (${pr.calls || 0} 次)`
+    );
+  }
+
+  const postRefillHtml = winStats?.postRefill
+    ? `<div class="agy-hs-qpop-usage-refill" title="${escapeHtmlAttr(
+        `检测到倒计时不变的额度重置 (${formatRangeTimeCompact(winStats.postRefill.refilledAt)})，重置后累计 ${formatExactNumber(winStats.postRefill.totalTokens || 0)} tok (${winStats.postRefill.calls || 0} 次)`
+      )}">
+        <span>重置后</span>
+        <strong>${winStats.postRefill.totalTokens > 0 ? formatCompactTokens(winStats.postRefill.totalTokens, 1) : '0'}</strong>
+      </div>`
+    : '';
 
   return `
-    <div class="agy-hs-qpop-usage-card ${accentClass}" title="${escapeHtmlAttr(tip)}">
-      <div class="agy-hs-qpop-usage-head">
+    <article class="agy-hs-qpop-usage-card ${accentClass}" title="${escapeHtmlAttr(tipLines.join('\n'))}">
+      <header class="agy-hs-qpop-usage-head">
         <span class="agy-hs-qpop-usage-title">${escapeHtmlAttr(title)}</span>
         <span class="agy-hs-qpop-usage-calls">${calls} 次</span>
-      </div>
+      </header>
+      <div class="agy-hs-qpop-usage-range">${escapeHtmlAttr(rangeLabel)}</div>
       <div class="agy-hs-qpop-usage-tok">
         <strong>${tok > 0 ? formatCompactTokens(tok, 1) : '0'}</strong>
         <span>tok</span>
+      </div>
+      <div class="agy-hs-qpop-usage-net">
+        <span>净耗</span>
+        <strong>${activeTok > 0 ? formatCompactTokens(activeTok, 1) : '0'}</strong>
       </div>
       <div class="agy-hs-qpop-usage-cache-row">
         <span>缓存率</span>
@@ -174,62 +248,50 @@ function renderQuotaUsageMetricCardHtml(title, winStats, accentClass) {
         <span>入 ${formatCompactTokens(totalIn, 1)}</span>
         <span>出 ${formatCompactTokens(outTok, 1)}</span>
       </div>
-    </div>`;
+      ${postRefillHtml}
+    </article>`;
 }
 
-/** 渲染配额浮窗高级区中的各模型/窗口配额桶明细列表 */
-function renderQuotaBucketsBreakdownHtml(groups = []) {
-  if (!Array.isArray(groups) || groups.length === 0) return '';
-  const rowsHtml = groups
-    .map((g) => {
-      const clrCls = `agy-hs-q-clr-${g.statusLevel || 'normal'}`;
-      const bgCls = `agy-hs-q-bg-${g.statusLevel || 'normal'}`;
-      const pctStr = formatPercent1(g.remainingPercent);
-      const resetBrief = g.countdownText || g.resetClockText || (g.disabled ? '暂时受限' : '');
-      const tagHtml = g.windowLabel
-        ? `<span class="agy-hs-qpop-win-tag">${escapeHtmlAttr(g.windowLabel)}</span>`
-        : '';
-      const tip = `${g.displayName}${g.windowLabel ? ` (${g.windowLabel})` : ''} · 剩余 ${pctStr} / 已用 ${formatPercent1(g.usedPercent)}${g.resetFullText ? ` · ${g.resetFullText}` : ''}`;
-      return `
-        <div class="agy-hs-qpop-bucket-row" title="${escapeHtmlAttr(tip)}">
-          <div class="agy-hs-qpop-bucket-top">
-            <span class="agy-hs-qpop-bucket-name"><span>${escapeHtmlAttr(g.displayName)}</span>${tagHtml}</span>
-            <strong class="agy-hs-qpop-bucket-pct ${clrCls}">${pctStr}</strong>
-          </div>
-          <div class="agy-hs-qpop-usage-bar">
-            <div class="agy-hs-qpop-fill ${bgCls}" style="width:${pctStr}"></div>
-          </div>
-          ${resetBrief ? `<div class="agy-hs-qpop-bucket-sub">${escapeHtmlAttr(resetBrief)}</div>` : ''}
-        </div>`;
-    })
-    .join('');
-
-  return `
-    <div class="agy-hs-qpop-buckets-wrap">
-      <div class="agy-hs-qpop-adv-toolbar" style="margin-top:9px;margin-bottom:6px;">
-        <span class="agy-hs-qpop-adv-label">配额桶明细 (${groups.length})</span>
-        <span class="agy-hs-qpop-adv-scope">实时余量</span>
-      </div>
-      <div class="agy-hs-scroll-list agy-hs-qpop-buckets-list">${rowsHtml}</div>
-    </div>`;
-}
-
-/** 渲染配额浮窗「高级显示」内部：统计当前登录账号 5h/本周 Token 消耗与各配额桶明细 */
+/** 渲染配额浮窗「高级显示」内部：精简聚焦当前账号 5h 与周重置周期的精准 Token 消耗 */
 function renderQuotaAdvancedBodyHtml(quotaVm) {
   const usage = resolveCurrentAccountWindowUsage(quotaVm);
-  const scopeTag = usage.isMultiAccountIsolated ? '已按账号隔离' : '当前账号统计';
-  const bucketsHtml = renderQuotaBucketsBreakdownHtml(quotaVm?.groups || []);
+  const w5 = usage.window5h;
+  const wk = usage.windowWeek;
+  const hasMidCycleRefill = Boolean(w5?.postRefill || wk?.postRefill);
+
+  let scopeTag = '按账号精准统计';
+  let scopeTip = '基于当前登录账号的 1 分钟高精度账本与官方重置周期锚点统计，自动隔离其他账号与历史残留';
+  if (hasMidCycleRefill) {
+    scopeTag = '含中途重置追踪';
+    scopeTip = '检测到周期内发生过额度重置（倒计时未变），已同时保留完整重置周期总消耗与重置后增量';
+  } else if (wk?.trackingPartial && wk.trackingSinceMs) {
+    scopeTag = `自 ${formatRangeTimeCompact(wk.trackingSinceMs)} 起`;
+    scopeTip = `本账号首次独立记账时刻为 ${formatRangeTimeCompact(wk.trackingSinceMs)}，已自动隔离此前未归因历史，下个周期起完整覆盖`;
+  } else if (usage.isMultiAccountIsolated) {
+    scopeTag = '多账号已隔离';
+  }
+
+  let footNoteHtml = '';
+  if (hasMidCycleRefill) {
+    footNoteHtml = `<div class="agy-hs-qpop-adv-note">已感知中途额度重置（倒计时不变），主值展示本重置周期总消耗</div>`;
+  } else if (wk?.trackingPartial && wk.trackingSinceMs) {
+    const excludedTip =
+      (wk.excludedUnattributedTokens || 0) > 0
+        ? `已隔离 ${formatCompactTokens(wk.excludedUnattributedTokens, 1)} 未归因历史 Token，防止混入其他账号用量`
+        : '本周期起点早于该账号首次识别时刻，仅计入归属当前账号的消耗';
+    footNoteHtml = `<div class="agy-hs-qpop-adv-note" title="${escapeHtmlAttr(excludedTip)}">本周自 ${escapeHtmlAttr(formatRangeTimeCompact(wk.trackingSinceMs))} 起独立记账，已隔离非本账号历史</div>`;
+  }
 
   return `
     <div class="agy-hs-qpop-adv-toolbar">
-      <span class="agy-hs-qpop-adv-label">当前账号 Token 消耗</span>
-      <span class="agy-hs-qpop-adv-scope">${escapeHtmlAttr(scopeTag)}</span>
+      <span class="agy-hs-qpop-adv-label">本周期 Token 消耗</span>
+      <span class="agy-hs-qpop-adv-scope" title="${escapeHtmlAttr(scopeTip)}">${escapeHtmlAttr(scopeTag)}</span>
     </div>
     <div class="agy-hs-qpop-usage-grid">
-      ${renderQuotaUsageMetricCardHtml(usage.window5h.label, usage.window5h, 'agy-hs-qpop-usage-5h')}
-      ${renderQuotaUsageMetricCardHtml(usage.windowWeek.label, usage.windowWeek, 'agy-hs-qpop-usage-wk')}
+      ${renderQuotaUsageMetricCardHtml(w5.label, w5, 'agy-hs-qpop-usage-5h', false)}
+      ${renderQuotaUsageMetricCardHtml(wk.label, wk, 'agy-hs-qpop-usage-wk', true)}
     </div>
-    ${bucketsHtml}
+    ${footNoteHtml}
   `;
 }
 
@@ -318,7 +380,7 @@ function renderAccountQuotaPopover(quotaVm, isRefreshing = false) {
         <button type="button" class="agy-hs-adv-btn" data-hs-quota-refresh="1" title="穿透缓存立即刷新云端额度">
           <span class="${isRefreshing ? 'agy-hs-spin' : ''}" style="display:inline-flex;">${ICONS.refresh}</span>
         </button>
-        <button type="button" class="agy-hs-adv-btn ${isAdv ? 'agy-hs-adv-btn-active' : ''}" data-hs-adv-toggle="quota" title="${isAdv ? '收起高级明细' : '高级显示：查看当前账号 5h/本周 Token 消耗与各配额桶明细'}">
+        <button type="button" class="agy-hs-adv-btn ${isAdv ? 'agy-hs-adv-btn-active' : ''}" data-hs-adv-toggle="quota" title="${isAdv ? '收起周期消耗' : '高级显示：查看当前账号 5h 与周重置周期的 Token 消耗'}">
           ${ICONS.advanced}
         </button>
       </span>
@@ -832,7 +894,6 @@ module.exports = {
   computeContextBarWidths,
   renderModelBreakdownItemsHtml,
   renderToolBreakdownItemsHtml,
-  renderQuotaBucketsBreakdownHtml,
   renderQuotaAdvancedBodyHtml,
   renderQuotaWindowCardHtml,
   renderAccountQuotaPopover,

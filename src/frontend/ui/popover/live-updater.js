@@ -2,6 +2,7 @@
 
 const { appState } = require('../../core/state');
 const { getSettings } = require('../../core/settings-store');
+const { getAccountUsageRevision } = require('../../engines/account-usage');
 const {
   formatCompactTokens,
   formatExactNumber,
@@ -36,17 +37,12 @@ function updateOpenPopoverInPlace(panelKey, payload, anchorEl = null, cascadeId 
     const quotaVm = payload;
     const isRefreshing = !!appState.globalQuotaCache.fetchingPromise;
     const maskFlag = getSettings().maskAccountIdentity ? 1 : 0;
-    const sig = `quota:${quotaVm?.fetchedAt || 0}:${quotaVm?.pillText || ''}:${quotaVm?.groups?.length || 0}:${isRefreshing ? 1 : 0}:${appState.advancedExpanded.quota ? 1 : 0}:${appState.activeAccountId || ''}:${maskFlag}`;
+    const usageRev = appState.advancedExpanded.quota ? getAccountUsageRevision() : 0;
+    const sig = `quota:${quotaVm?.fetchedAt || 0}:${quotaVm?.pillText || ''}:${isRefreshing ? 1 : 0}:${appState.advancedExpanded.quota ? 1 : 0}:${appState.activeAccountId || ''}:${maskFlag}:${usageRev}`;
     if (popoverEl._lastStatsSig === sig) return;
     popoverEl._lastStatsSig = sig;
 
-    const listEl = popoverEl.querySelector('.agy-hs-scroll-list');
-    const prevScroll = listEl ? listEl.scrollTop : 0;
     popoverEl.innerHTML = renderAccountQuotaPopover(quotaVm, isRefreshing);
-    const nextListEl = popoverEl.querySelector('.agy-hs-scroll-list');
-    if (nextListEl && prevScroll > 0) {
-      nextListEl.scrollTop = prevScroll;
-    }
     if (anchorEl) {
       positionPopoverRelativeToAnchor(popoverEl, anchorEl);
       refreshPopoverGeometryCache();

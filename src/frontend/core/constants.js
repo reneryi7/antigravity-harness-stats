@@ -4,7 +4,7 @@
 const EXT_VERSION =
   typeof __AGY_HS_BUILD_VERSION__ === 'string' && __AGY_HS_BUILD_VERSION__
     ? __AGY_HS_BUILD_VERSION__
-    : '1.8.0';
+    : '1.9.0';
 
 const GLOBAL_CACHE_STORAGE_KEY = 'agy_hs_global_usage_index_v3';
 const DB_STAT_CACHE_STORAGE_KEY = 'agy_hs_db_stat_cache_v1';

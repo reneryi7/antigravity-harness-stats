@@ -10,6 +10,37 @@ const {
 } = require('./indexer');
 
 const UNATTRIBUTED_ACCOUNT_ID = '__unattributed__';
+const bucketRangeCache = new WeakMap();
+const bucketDayKeyCache = new Map();
+const MAX_BUCKET_DAY_KEY_CACHE = 8000;
+
+function getCachedBucketDayKey(bucketEpoch) {
+  let key = bucketDayKeyCache.get(bucketEpoch);
+  if (key !== undefined) return key;
+  key = formatDateYmd(bucketEpoch * QUARTER_HOUR_MS + QUARTER_HOUR_MS / 2);
+  if (bucketDayKeyCache.size >= MAX_BUCKET_DAY_KEY_CACHE) {
+    bucketDayKeyCache.clear();
+  }
+  bucketDayKeyCache.set(bucketEpoch, key);
+  return key;
+}
+
+function getConvBucketEpochRange(buckets) {
+  const cached = bucketRangeCache.get(buckets);
+  if (cached && cached.len === buckets.length) {
+    return cached;
+  }
+  let minEpoch = Infinity;
+  let maxEpoch = -Infinity;
+  for (let i = 0; i < buckets.length; i++) {
+    const ep = buckets[i][0];
+    if (ep < minEpoch) minEpoch = ep;
+    if (ep > maxEpoch) maxEpoch = ep;
+  }
+  const range = { len: buckets.length, minEpoch, maxEpoch };
+  bucketRangeCache.set(buckets, range);
+  return range;
+}
 
 function clampPercent(val) {
   const n = Number(val);
@@ -23,6 +54,23 @@ function clampPercent(val) {
  */
 function buildLiveOverrideEntry(cid, liveCache, persisted) {
   const steps = liveCache.steps || [];
+  const gmList = liveCache.generatorMetadata || [];
+  const overrideSig = [
+    liveCache.lastDataSig || '',
+    liveCache.lastFetchAt || 0,
+    steps.length,
+    gmList.length,
+    appState.activeAccountId || '',
+    persisted?.syncedAt || 0,
+    persisted?.t || '',
+    persisted?.w || '',
+    persisted?.acct || ''
+  ].join('|');
+  const cachedOverride = liveCache._hsLiveOverrideCache;
+  if (cachedOverride && cachedOverride.sig === overrideSig && cachedOverride.entry) {
+    return cachedOverride.entry;
+  }
+
   const stepTsMap = new Map();
   const sortedStepIndices = [];
   let minTs = Infinity;
@@ -44,7 +92,7 @@ function buildLiveOverrideEntry(cid, liveCache, persisted) {
   if (!Number.isFinite(minTs)) minTs = persisted?.c || maxTs;
 
   const buckets = buildQuarterBucketsFromData(
-    liveCache.generatorMetadata,
+    gmList,
     (stepIdx) => resolveNearestStepTimestamp(stepTsMap, sortedStepIndices, stepIdx, maxTs),
     { steps }
   );
@@ -57,7 +105,7 @@ function buildLiveOverrideEntry(cid, liveCache, persisted) {
       : '';
   const isRecentlyModified = Date.now() - maxTs < 10 * 60 * 1000;
 
-  return {
+  const entry = {
     m: maxTs,
     s: persisted?.s || 0,
     c: persisted?.c || minTs,
@@ -68,6 +116,8 @@ function buildLiveOverrideEntry(cid, liveCache, persisted) {
     syncedAt: liveCache.lastFetchAt || Date.now(),
     b: buckets
   };
+  liveCache._hsLiveOverrideCache = { sig: overrideSig, entry };
+  return entry;
 }
 
 function getLiveVisibleConvOverrides(existingIndexCache = null) {
@@ -166,9 +216,17 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
     }
   }
 
+  // 预计算半开区间 [rangeStartMs, rangeEndMs) 对应的整数 15m 桶范围，O(1) 剪枝区间外历史会话
+  const minReqEpoch = Math.floor(rangeStartMs / QUARTER_HOUR_MS);
+  const maxReqEpoch = Math.floor((rangeEndMs - 1) / QUARTER_HOUR_MS);
+  const hasValidEpochRange = rangeEndMs > rangeStartMs;
+
   for (const [cid, rawConv] of convEntries) {
     const conv = liveOverrides.has(cid) ? liveOverrides.get(cid) : rawConv;
-    if (!conv || !Array.isArray(conv.b) || conv.b.length === 0) continue;
+    if (!hasValidEpochRange || !conv || !Array.isArray(conv.b) || conv.b.length === 0) continue;
+
+    const convRange = getConvBucketEpochRange(conv.b);
+    if (convRange.maxEpoch < minReqEpoch || convRange.minEpoch > maxReqEpoch) continue;
 
     const convAcct = conv.acct || (convAccountMap ? convAccountMap[cid] || '' : '');
     const wsName = conv.w || '未绑定工作区';
@@ -185,9 +243,7 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
     for (let bi = 0; bi < conv.b.length; bi++) {
       const b = conv.b[bi];
       const bucketEpoch = b[0];
-      const bStartMs = bucketEpoch * QUARTER_HOUR_MS;
-      const bEndMs = bStartMs + QUARTER_HOUR_MS;
-      if (bEndMs <= rangeStartMs || bStartMs >= rangeEndMs) continue;
+      if (bucketEpoch < minReqEpoch || bucketEpoch > maxReqEpoch) continue;
       matchedBuckets.push(b);
       convIn += b[5] || 0;
       convCacheRead += b[6] || 0;
@@ -331,7 +387,7 @@ function aggregateGlobalStatsForRange(rangeStartMs, rangeEndMs, filterOpts = {})
       mEntry.streamOutTok += streamOutTok;
       mEntry.modelDurMs += modelDurMs;
 
-      const dayKey = formatDateYmd(bStartMs + QUARTER_HOUR_MS / 2);
+      const dayKey = getCachedBucketDayKey(bucketEpoch);
       let dEntry = dayMap.get(dayKey);
       if (!dEntry) {
         dEntry = {

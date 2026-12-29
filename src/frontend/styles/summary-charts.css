@@ -775,10 +775,12 @@
   padding-top: 4px;
 }
 
-/* 模型用量与性能面板（宽敞清晰布局，100% 精确遥测指标） */
+/* 模型用量与性能面板（宽敞清晰布局，100% 精确遥测指标；下方重型区块启用 content-visibility 隔离开销） */
 .agy-hs-models-panel {
   padding: 15px 17px;
   gap: 12px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 220px;
 }
 
 /* 模型明细卡片网格 */
@@ -832,6 +834,15 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 300px;
+}
+
+@supports not (content-visibility: auto) {
+  .agy-hs-models-panel,
+  .agy-hs-insights-grid {
+    contain: layout style paint;
+  }
 }
 
 @media (max-width: 820px) {

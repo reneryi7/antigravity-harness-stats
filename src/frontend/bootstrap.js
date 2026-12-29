@@ -45,6 +45,7 @@ const {
 const {
   syncGlobalUsageData,
   aggregateGlobalStatsForRange,
+  resetIndexerRuntimeCaches,
   reloadGlobalIndexCacheFromStorage,
   reloadDbStatCacheFromStorage,
   flushPendingGlobalCaches,
@@ -456,6 +457,8 @@ function bootstrap() {
   // 低开销 DOM 观察器：源头忽略 Monaco 编辑器、Xterm 终端、代码块及扩展自身多实例节点
   let domRenderTimer = null;
   let routeFollowupTimer = null;
+  let idleWarmupTimer = null;
+  let idleWarmupRic = null;
   const pendingChatChangedNodes = new Set();
   const domObserver = new MutationObserver((mutations) => {
     if (appState.isUpdatingDom || isDocumentHidden()) return;
@@ -738,6 +741,44 @@ function bootstrap() {
     if (appState.visibleCascadeIds.size > 0) {
       scheduleNextPoll(ACTIVE_POLL_MS);
     }
+
+    // 一次性空闲低功耗预热：启动后 6.5s 若页面可见且无生成任务，温和预索引最近 24h 会话实现用量汇总真正秒开
+    if (!idleWarmupTimer && !appState.summaryState.lastSyncedAt) {
+      idleWarmupTimer = setTimeout(() => {
+        idleWarmupTimer = null;
+        if (appState.isDisposed || isDocumentHidden() || appState.summaryState.open) return;
+        if (appState.summaryState.lastSyncedAt > 0 || appState.globalSyncInFlight) return;
+        const hasGenerating = (appState.activePanes || []).some((p) => p?.isGenerating);
+        if (hasGenerating) return;
+
+        const runWarmup = () => {
+          idleWarmupRic = null;
+          if (appState.isDisposed || isDocumentHidden() || appState.summaryState.open) return;
+          if (appState.summaryState.lastSyncedAt > 0 || appState.globalSyncInFlight) return;
+          const nowMs = Date.now();
+          syncGlobalUsageData({
+            rangeStartMs: nowMs - 24 * 3600000,
+            rangeEndMs: nowMs,
+            includePreviousPeriod: true,
+            forceRefresh: false,
+            concurrency: 5
+          })
+            .then((res) => {
+              if (!appState.isDisposed && res) {
+                appState.summaryState.totalDiscovered = res.totalDiscovered || 0;
+                appState.summaryState.lastSyncedAt = Date.now();
+              }
+            })
+            .catch(() => {});
+        };
+
+        if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+          idleWarmupRic = window.requestIdleCallback(runWarmup, { timeout: 3000 });
+        } else {
+          runWarmup();
+        }
+      }, 6500);
+    }
   }
 
   if (document.readyState === 'loading') {
@@ -811,7 +852,16 @@ function bootstrap() {
     disposeSummaryModalTimers();
     disposeGlobalCacheTimers();
     disposeAccountUsageTimers();
+    resetIndexerRuntimeCaches();
     resetRpcTelemetry();
+    if (idleWarmupTimer) {
+      clearTimeout(idleWarmupTimer);
+      idleWarmupTimer = null;
+    }
+    if (idleWarmupRic !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(idleWarmupRic);
+      idleWarmupRic = null;
+    }
     if (domRenderTimer) {
       clearTimeout(domRenderTimer);
       domRenderTimer = null;

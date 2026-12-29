@@ -23,6 +23,17 @@ const {
 
 let activeSyncMeta = null;
 let pendingSyncRequest = null;
+let cachedStandaloneDir = '';
+let cachedStandaloneDirAt = 0;
+const STANDALONE_DIR_CACHE_TTL_MS = 30 * 60 * 1000;
+const SUBAGENT_STATIC_AGE_MS = 72 * 3600 * 1000; // 纯子代理静止超过 72h 后免重复 StatUri（forceRefresh 除外）
+const STAT_CONCURRENCY = 32;
+const DEFAULT_INDEX_CONCURRENCY = 16;
+
+function resetIndexerRuntimeCaches() {
+  cachedStandaloneDir = '';
+  cachedStandaloneDirAt = 0;
+}
 
 function encodeFileUriSegment(seg) {
   return encodeURIComponent(seg).replace(
@@ -240,8 +251,12 @@ async function discoverAllConversations(options = {}) {
   }
 
   const searchLimit = needDeepFsScan ? 2500 : 300;
+  const needStandaloneRpc =
+    forceRefresh || !cachedStandaloneDir || nowMs - cachedStandaloneDirAt > STANDALONE_DIR_CACHE_TTL_MS;
   const [sdRes, searchActiveRes, searchArchRes, allTrajRes] = await Promise.all([
-    callLsRpc('GetStandaloneDir', {}).catch(() => null),
+    needStandaloneRpc
+      ? callLsRpc('GetStandaloneDir', {}).catch(() => null)
+      : Promise.resolve({ standaloneDir: cachedStandaloneDir }),
     callLsRpc('SearchConversations', {
       query: '',
       limit: searchLimit,
@@ -254,6 +269,10 @@ async function discoverAllConversations(options = {}) {
     }).catch(() => null),
     callLsRpc('GetAllCascadeTrajectories', {}).catch(() => null)
   ]);
+  if (sdRes?.standaloneDir) {
+    cachedStandaloneDir = String(sdRes.standaloneDir);
+    cachedStandaloneDirAt = Date.now();
+  }
 
   const metaMap = new Map();
   const applySearchRows = (rows) => {
@@ -265,7 +284,10 @@ async function discoverAllConversations(options = {}) {
         title: r.title || prev.title || '',
         workspaceName: cleanWorkspaceDisplayName(r.workspaceName, ''),
         modTimeMs: Math.max(prev.modTimeMs || 0, Number.isFinite(modMs) ? modMs : 0),
-        createdAtMs: prev.createdAtMs || 0
+        createdAtMs: prev.createdAtMs || 0,
+        stepCount: prev.stepCount || 0,
+        hasTrajectorySummary: prev.hasTrajectorySummary || false,
+        isSubagentHint: prev.isSubagentHint || false
       });
     }
   };
@@ -282,20 +304,30 @@ async function discoverAllConversations(options = {}) {
       prev.workspaceName && prev.workspaceName !== '未绑定工作区' ? prev.workspaceName : '',
       wsObj?.workspaceFolderAbsoluteUri || wsObj?.repository?.computedName || ''
     );
+    const stepCount = Number(s?.stepCount || s?.numSteps || 0) || prev.stepCount || 0;
+    const isSubagentHint = Boolean(
+      prev.isSubagentHint || s?.parentConversationId || s?.subagentSpec || s?.metadata?.parentConversationId
+    );
     metaMap.set(cid, {
       title: s?.annotations?.title || s?.summary || prev.title || '',
       workspaceName: wsName,
       modTimeMs: Math.max(prev.modTimeMs || 0, Number.isFinite(modMs) ? modMs : 0),
-      createdAtMs: Number.isFinite(crtMs) && crtMs > 0 ? crtMs : prev.createdAtMs || 0
+      createdAtMs: Number.isFinite(crtMs) && crtMs > 0 ? crtMs : prev.createdAtMs || 0,
+      stepCount,
+      hasTrajectorySummary: true,
+      isSubagentHint
     });
   }
 
   const dbStatCache = loadDbStatCache();
   const startDbEpoch = getDbStatClearEpoch();
-  const indexCacheConvs = loadGlobalIndexCache().convs || {};
   const statMap = new Map();
 
-  // 始终执行轻量 ReadDir 差集扫描：仅对不在 metaMap 中的纯子代理/无摘要新增或近期活跃 `.db` 发 StatUri
+  // 始终执行轻量 ReadDir 差集扫描：
+  // 1) 优先直提 ReadDir 条目自带的时间戳/大小（0 StatUri RPC）；
+  // 2) 已在 metaMap 取得权威最新时间戳的主会话直接跳过 StatUri；
+  // 3) 静止超过 72h 的历史无摘要子代理直接复用 dbStatCache（forceRefresh 时全量复检）；
+  // 4) 剩余需 StatUri 条目通过 32 并发滑动 worker 池拉取，消除分批尾延迟气泡。
   if (sdRes?.standaloneDir) {
     const baseDir = String(sdRes.standaloneDir)
       .replace(/\\/g, '/')
@@ -311,19 +343,32 @@ async function discoverAllConversations(options = {}) {
 
     const toStatEntries = [];
     const scanNowMs = Date.now();
-    const staleSkipAgeMs = Math.max(7 * 86400000, spanMs + 86400000);
+    let inlineStatDirty = false;
     for (const ent of rdRes?.entries || []) {
       const uri = ent?.uri || '';
       const m = uri.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.db$/i);
       if (!m) continue;
       const cid = m[1];
 
-      if (metaMap.has(cid) && (metaMap.get(cid).modTimeMs || 0) > 0 && !forceRefresh) {
+      // 优先利用 ReadDir 条目自带的 modTime / size，直接省去 StatUri 往返
+      const entModIso = ent?.modTime || ent?.modifiedTime || ent?.lastModifiedTime || '';
+      const entModMs = entModIso ? fastParseIsoMs(entModIso) : NaN;
+      const entSize = Number(ent?.size ?? ent?.sizeBytes ?? 0) || 0;
+      if (Number.isFinite(entModMs) && entModMs > 0) {
+        statMap.set(cid, { modTimeMs: entModMs, sizeBytes: entSize });
+        if (getDbStatClearEpoch() === startDbEpoch) {
+          dbStatCache[cid] = { m: entModMs, s: entSize };
+          inlineStatDirty = true;
+        }
+        continue;
+      }
+
+      if (metaMap.has(cid) && (metaMap.get(cid).modTimeMs || 0) > 0) {
         continue;
       }
 
       const cachedSt = dbStatCache[cid];
-      if (!forceRefresh && cachedSt && cachedSt.m > 0 && scanNowMs - cachedSt.m > staleSkipAgeMs) {
+      if (!forceRefresh && cachedSt && cachedSt.m > 0 && scanNowMs - cachedSt.m > SUBAGENT_STATIC_AGE_MS) {
         statMap.set(cid, { modTimeMs: cachedSt.m, sizeBytes: cachedSt.s || 0 });
         continue;
       }
@@ -332,32 +377,38 @@ async function discoverAllConversations(options = {}) {
     }
 
     if (toStatEntries.length > 0) {
-      const STAT_BATCH = 32;
-      let statDirty = false;
-      for (let i = 0; i < toStatEntries.length; i += STAT_BATCH) {
-        const batch = toStatEntries.slice(i, i + STAT_BATCH);
-        const resArr = await Promise.all(
-          batch.map(([, uri]) => callLsRpc('StatUri', { uri, userInitiated: false }).catch(() => null))
-        );
-        const liveDbStatCache = loadDbStatCache();
-        const canWriteDbStat = getDbStatClearEpoch() === startDbEpoch;
-        for (let j = 0; j < batch.length; j++) {
-          const st = resArr[j];
+      let statDirty = inlineStatDirty;
+      let nextStatIdx = 0;
+      const statWorkers = [];
+      const workerCount = Math.min(STAT_CONCURRENCY, toStatEntries.length);
+
+      const runStatWorker = async () => {
+        while (nextStatIdx < toStatEntries.length) {
+          const idx = nextStatIdx++;
+          const [cid, uri] = toStatEntries[idx];
+          const st = await callLsRpc('StatUri', { uri, userInitiated: false }).catch(() => null);
           if (!st) continue;
-          const cid = batch[j][0];
           const modMs = st.modTime ? fastParseIsoMs(st.modTime) : 0;
           const sizeBytes = Number(st.size || 0) || 0;
           const validMod = Number.isFinite(modMs) ? modMs : 0;
           statMap.set(cid, { modTimeMs: validMod, sizeBytes });
-          if (canWriteDbStat) {
+          if (getDbStatClearEpoch() === startDbEpoch) {
+            const liveDbStatCache = loadDbStatCache();
             liveDbStatCache[cid] = { m: validMod, s: sizeBytes };
             statDirty = true;
           }
         }
+      };
+
+      for (let w = 0; w < workerCount; w++) {
+        statWorkers.push(runStatWorker());
       }
+      await Promise.all(statWorkers);
       if (statDirty && getDbStatClearEpoch() === startDbEpoch) {
         scheduleSaveDbStatCache();
       }
+    } else if (inlineStatDirty && getDbStatClearEpoch() === startDbEpoch) {
+      scheduleSaveDbStatCache();
     }
   }
 
@@ -387,7 +438,10 @@ async function discoverAllConversations(options = {}) {
       sizeBytes: st?.sizeBytes || prevIdx?.s || 0,
       createdAtMs: meta?.createdAtMs || prevIdx?.c || 0,
       title: meta?.title || prevIdx?.t || '',
-      workspaceName: meta?.workspaceName || prevIdx?.w || '未绑定工作区'
+      workspaceName: meta?.workspaceName || prevIdx?.w || '未绑定工作区',
+      stepCount: meta?.stepCount || 0,
+      hasTrajectorySummary: Boolean(meta?.hasTrajectorySummary),
+      isSubagentHint: Boolean(meta?.isSubagentHint)
     });
   }
 
@@ -791,20 +845,75 @@ function collectCheckpointStepIndices(stepEntries, gmList = []) {
   return [...new Set(indices)].sort((a, b) => a - b).slice(0, 16);
 }
 
-async function indexSingleConversation(convInfo) {
+function buildTurnSampleStepIndices(maxStepIdx, sampleCount = 12) {
+  const sampleSteps = [];
+  for (let k = 1; k <= sampleCount; k++) {
+    sampleSteps.push(Math.min(maxStepIdx, Math.round((maxStepIdx * k) / (sampleCount + 1))));
+  }
+  return [...new Set(sampleSteps)];
+}
+
+async function indexSingleConversation(convInfo, options = {}) {
   const { id } = convInfo;
+  const forceRefresh = !!options.forceRefresh;
   const activeCascadeId = appState.activeCascadeId;
-  const [metaRes, firstGmRes] = await Promise.all([
-    callLsRpc('GetConversationMetadata', { conversationId: id }).catch(() => null),
-    callLsRpc('GetCascadeTrajectoryGeneratorMetadata', {
-      cascadeId: id,
-      generatorMetadataOffset: 0
-    }).catch(() => null)
+  const existingEntry = loadGlobalIndexCache().convs?.[id];
+  const liveCache = appState.sessionCaches.get(id);
+  const liveSteps = !liveCache?.evictedRaw && Array.isArray(liveCache?.steps) ? liveCache.steps : null;
+
+  // 1. 内存直通优化：当前/最近已完整同步的活跃会话直接零 RPC 复用内存 generatorMetadata 与 steps
+  const canReuseLiveGm = Boolean(
+    !forceRefresh &&
+      liveCache &&
+      !liveCache.evictedRaw &&
+      liveCache.isHydrated &&
+      Array.isArray(liveCache.generatorMetadata) &&
+      liveCache.generatorMetadata.length > 0 &&
+      (liveCache.lastFetchAt || 0) >= (convInfo.modTimeMs || 0)
+  );
+
+  // 2. 元数据完备剪枝：已由 trajectorySummaries 提供完整基础元数据的主会话跳过冗余 GetConversationMetadata RPC
+  const hasCompleteSummaryMeta = Boolean(
+    !forceRefresh &&
+      convInfo.hasTrajectorySummary &&
+      (convInfo.createdAtMs || 0) > 0 &&
+      Boolean(convInfo.title) &&
+      Boolean(convInfo.workspaceName) &&
+      convInfo.workspaceName !== '未绑定工作区' &&
+      (convInfo.stepCount || 0) > 0 &&
+      !convInfo.isSubagentHint
+  );
+
+  // 3. 长跨度会话前瞻并发：无 liveSteps 且已知跨度 > 2h、步数 > 4 时，在首轮并发中一并拉取 GetTrajectoryTurns 省掉一趟串行 RTT
+  const preEstimatedMaxStep = Math.max(0, (convInfo.stepCount || 0) - 1);
+  const canPrefetchTurns = Boolean(
+    !liveSteps?.length &&
+      (convInfo.createdAtMs || 0) > 0 &&
+      (convInfo.modTimeMs || 0) - convInfo.createdAtMs > 2 * 3600 * 1000 &&
+      preEstimatedMaxStep > 4
+  );
+
+  const [metaRes, firstGmRes, prefetchedTurnsRes] = await Promise.all([
+    hasCompleteSummaryMeta
+      ? Promise.resolve(null)
+      : callLsRpc('GetConversationMetadata', { conversationId: id }).catch(() => null),
+    canReuseLiveGm
+      ? Promise.resolve(null)
+      : callLsRpc('GetCascadeTrajectoryGeneratorMetadata', {
+          cascadeId: id,
+          generatorMetadataOffset: 0
+        }).catch(() => null),
+    canPrefetchTurns
+      ? callLsRpc('GetTrajectoryTurns', {
+          cascadeId: id,
+          stepIndices: buildTurnSampleStepIndices(preEstimatedMaxStep, 12)
+        }).catch(() => null)
+      : Promise.resolve(null)
   ]);
 
-  let gmList = firstGmRes?.generatorMetadata || [];
+  let gmList = canReuseLiveGm ? liveCache.generatorMetadata : firstGmRes?.generatorMetadata || [];
   // 与 cascade-sync 保持一致：单页 >= 50 条即按实际首页 pageSize 动态翻页，杜绝超长会话被静默截断
-  if (gmList.length >= 50) {
+  if (!canReuseLiveGm && gmList.length >= 50) {
     const pageSize = gmList.length;
     let offset = gmList.length;
     for (let page = 0; page < 40; page++) {
@@ -821,7 +930,8 @@ async function indexSingleConversation(convInfo) {
   }
 
   const md = metaRes?.metadata || {};
-  const isSubagent = md.parentConversationId || md.subagentSpec ? 1 : 0;
+  const isSubagent =
+    md.parentConversationId || md.subagentSpec || (!metaRes && convInfo.isSubagentHint) ? 1 : 0;
   const subRole = md.subagentSpec?.role || md.subagentSpec?.typeName || '';
   const mdWs = md.workspaces?.[0];
   const workspaceName = cleanWorkspaceDisplayName(
@@ -854,7 +964,8 @@ async function indexSingleConversation(convInfo) {
   }
   if (modTimeMs < createdAtMs) modTimeMs = createdAtMs;
 
-  let maxStepIdx = Number(metaRes?.numSteps || 0) - 1;
+  const effectiveNumSteps = Number(metaRes?.numSteps || convInfo.stepCount || 0);
+  let maxStepIdx = effectiveNumSteps - 1;
   for (const gm of gmList) {
     if (Array.isArray(gm?.stepIndices) && gm.stepIndices.length > 0) {
       const tail = gm.stepIndices[gm.stepIndices.length - 1];
@@ -862,24 +973,6 @@ async function indexSingleConversation(convInfo) {
     }
   }
   maxStepIdx = Math.max(1, maxStepIdx);
-
-  const existingEntry = loadGlobalIndexCache().convs?.[id];
-  const liveCache = appState.sessionCaches.get(id);
-  const liveSteps = !liveCache?.evictedRaw && Array.isArray(liveCache?.steps) ? liveCache.steps : null;
-
-  // 若会话已离开前端 LRU 内存 (liveSteps === null)，按需检测并补采 /compact 检查点步避免统计丢失
-  let effectiveStepEntries = null;
-  if (liveSteps && liveSteps.length > 0) {
-    effectiveStepEntries = liveSteps.map((step, stepIndex) => ({ stepIndex, step }));
-  } else {
-    const compactRanges = detectCompactFetchRanges(gmList, metaRes, existingEntry, liveCache, maxStepIdx);
-    if (compactRanges.length > 0) {
-      const fetchedEntries = await fetchCompactStepEntries(id, compactRanges);
-      if (fetchedEntries.length > 0) {
-        effectiveStepEntries = fetchedEntries;
-      }
-    }
-  }
 
   const exactStepTsMap = new Map();
   const sortedExactIndices = [];
@@ -897,18 +990,58 @@ async function indexSingleConversation(convInfo) {
     }
   }
 
-  const anchors = [{ step: 0, ts: createdAtMs }];
-  if (exactStepTsMap.size === 0 && modTimeMs - createdAtMs > 2 * 3600 * 1000 && maxStepIdx > 4) {
-    const sampleSteps = [];
-    const sampleCount = 12;
-    for (let k = 1; k <= sampleCount; k++) {
-      sampleSteps.push(Math.min(maxStepIdx, Math.round((maxStepIdx * k) / (sampleCount + 1))));
+  // 空会话快速短路：无模型调用且无压缩记录时直接跳过 compact 补采与 turns 锚点 RPC
+  const hasAnyGmOrKnownCompact = Boolean(
+    gmList.length > 0 ||
+      existingEntry?.cp ||
+      (liveCache?.computed?.compactionCount || 0) > 0 ||
+      md.hasCheckpoint ||
+      (Number(md.compactionCount || 0) || 0) > 0
+  );
+
+  let effectiveStepEntries = null;
+  let turnsResp = prefetchedTurnsRes;
+
+  if (liveSteps && liveSteps.length > 0) {
+    effectiveStepEntries = liveSteps.map((step, stepIndex) => ({ stepIndex, step }));
+  } else if (hasAnyGmOrKnownCompact) {
+    const metaForCompact = metaRes || (effectiveNumSteps > 0 ? { numSteps: effectiveNumSteps, metadata: md } : null);
+    const compactRanges = detectCompactFetchRanges(
+      gmList,
+      metaForCompact,
+      existingEntry,
+      liveCache,
+      maxStepIdx
+    );
+    const needTurnsRpc = Boolean(
+      !canPrefetchTurns &&
+        exactStepTsMap.size === 0 &&
+        modTimeMs - createdAtMs > 2 * 3600 * 1000 &&
+        maxStepIdx > 4
+    );
+
+    // 将 compact 步补采与长跨度 turns 采样合并并行，消除串行等待
+    const [fetchedEntries, fetchedTurns] = await Promise.all([
+      compactRanges.length > 0 ? fetchCompactStepEntries(id, compactRanges) : Promise.resolve(null),
+      needTurnsRpc
+        ? callLsRpc('GetTrajectoryTurns', {
+            cascadeId: id,
+            stepIndices: buildTurnSampleStepIndices(maxStepIdx, 12)
+          }).catch(() => null)
+        : Promise.resolve(null)
+    ]);
+
+    if (fetchedEntries && fetchedEntries.length > 0) {
+      effectiveStepEntries = fetchedEntries;
     }
-    const turnsResp = await callLsRpc('GetTrajectoryTurns', {
-      cascadeId: id,
-      stepIndices: [...new Set(sampleSteps)]
-    }).catch(() => null);
-    for (const t of turnsResp?.turns || []) {
+    if (fetchedTurns) {
+      turnsResp = fetchedTurns;
+    }
+  }
+
+  const anchors = [{ step: 0, ts: createdAtMs }];
+  if (exactStepTsMap.size === 0 && turnsResp?.turns?.length > 0) {
+    for (const t of turnsResp.turns) {
       const fsMeta = t?.firstStep?.metadata;
       const sIdx = fsMeta?.sourceTrajectoryStepInfo?.stepIndex;
       const tsIso = fsMeta?.createdAt || fsMeta?.completedAt;
@@ -1009,7 +1142,10 @@ async function indexSingleConversation(convInfo) {
 }
 
 /**
- * 增量同步目标时间段内的跨会话使用索引（支持并发更宽区间 / 环比扩展窗口 / 强制刷新自动排队续跑）
+ * 增量同步目标时间段内的跨会话使用索引：
+ * - 优先同步当前展示区间内的高频/最新会话，其次再同步上期环比历史会话；
+ * - 支持 onBatchReady 渐进式流式回调（首批及当前期完成即刻渲染，体感秒出数据）；
+ * - 支持并发更宽区间 / 环比扩展窗口 / 强制刷新自动排队续跑，且飞行中动态挂载新回调监听。
  */
 async function syncGlobalUsageData({
   rangeStartMs,
@@ -1017,7 +1153,9 @@ async function syncGlobalUsageData({
   includePreviousPeriod = false,
   lookbackStartMs = null,
   forceRefresh = false,
-  onProgress = null
+  concurrency = DEFAULT_INDEX_CONCURRENCY,
+  onProgress = null,
+  onBatchReady = null
 } = {}) {
   const { effectiveStart, effectiveEnd, effectiveLookbackStartMs } = resolveSyncLookbackBounds({
     rangeStartMs,
@@ -1025,8 +1163,15 @@ async function syncGlobalUsageData({
     includePreviousPeriod,
     lookbackStartMs
   });
+  const effectiveConcurrency = Math.max(2, Math.min(24, Math.floor(Number(concurrency) || DEFAULT_INDEX_CONCURRENCY)));
 
   if (appState.globalSyncInFlight) {
+    // 飞行中接入新调用方的进度与渐进刷新回调（例如后台预热期间用户突然点开汇总面板）
+    if (activeSyncMeta) {
+      if (typeof onProgress === 'function') activeSyncMeta.progressListeners.add(onProgress);
+      if (typeof onBatchReady === 'function') activeSyncMeta.batchListeners.add(onBatchReady);
+    }
+
     const needsFollowup =
       !activeSyncMeta ||
       effectiveLookbackStartMs < activeSyncMeta.syncStartMs - LOOKBACK_DRIFT_TOLERANCE_MS ||
@@ -1044,7 +1189,9 @@ async function syncGlobalUsageData({
           ? Math.min(pendingSyncRequest.lookbackStartMs, effectiveLookbackStartMs)
           : effectiveLookbackStartMs,
         forceRefresh: Boolean(pendingSyncRequest?.forceRefresh || forceRefresh),
-        onProgress: onProgress || pendingSyncRequest?.onProgress || null
+        concurrency: Math.max(pendingSyncRequest?.concurrency || 0, effectiveConcurrency),
+        onProgress: onProgress || pendingSyncRequest?.onProgress || null,
+        onBatchReady: onBatchReady || pendingSyncRequest?.onBatchReady || null
       };
     }
     const firstRes = await appState.globalSyncInFlight;
@@ -1081,11 +1228,33 @@ async function syncGlobalUsageData({
     return combinedRes;
   }
 
+  const progressListeners = new Set();
+  const batchListeners = new Set();
+  if (typeof onProgress === 'function') progressListeners.add(onProgress);
+  if (typeof onBatchReady === 'function') batchListeners.add(onBatchReady);
+
+  const emitProgress = (payload) => {
+    for (const fn of progressListeners) {
+      try {
+        fn(payload);
+      } catch {}
+    }
+  };
+  const emitBatchReady = (payload) => {
+    for (const fn of batchListeners) {
+      try {
+        fn(payload);
+      } catch {}
+    }
+  };
+
   activeSyncMeta = {
     rangeStartMs: effectiveStart,
     syncStartMs: effectiveLookbackStartMs,
     includePreviousPeriod: !!includePreviousPeriod,
-    forceRefresh: !!forceRefresh
+    forceRefresh: !!forceRefresh,
+    progressListeners,
+    batchListeners
   };
   appState.globalSyncInFlight = (async () => {
     const activeIdSet = new Set(appState.visibleCascadeIds);
@@ -1106,7 +1275,8 @@ async function syncGlobalUsageData({
     }
 
     const lookbackFloorMs = effectiveLookbackStartMs - 12 * 3600 * 1000;
-    const targets = [];
+    const currentPeriodTargets = [];
+    const previousPeriodTargets = [];
     let metaPatchedOnly = false;
 
     for (const conv of convList) {
@@ -1125,7 +1295,11 @@ async function syncGlobalUsageData({
         forceRefresh;
 
       if (isMetaChanged || isActiveStale) {
-        targets.push(conv);
+        if (conv.modTimeMs >= effectiveStart || isVisibleActive) {
+          currentPeriodTargets.push(conv);
+        } else {
+          previousPeriodTargets.push(conv);
+        }
       } else if (existing) {
         let patchedThis = false;
         if (conv.title && (!existing.t || existing.t.startsWith('会话 '))) {
@@ -1143,20 +1317,33 @@ async function syncGlobalUsageData({
       }
     }
 
+    // 当前展示区间会话（最新优先）排在第一梯队，上期环比会话排在第二梯队
+    currentPeriodTargets.sort((a, b) => b.modTimeMs - a.modTimeMs);
+    previousPeriodTargets.sort((a, b) => b.modTimeMs - a.modTimeMs);
+    const currentPeriodTotal = currentPeriodTargets.length;
+    const targets =
+      previousPeriodTargets.length > 0
+        ? currentPeriodTargets.concat(previousPeriodTargets)
+        : currentPeriodTargets;
+
     let writtenCount = 0;
     if (targets.length > 0) {
-      const CONCURRENCY = 10;
       let nextIdx = 0;
       let doneCount = 0;
+      let currentPeriodDone = 0;
       let lastNotifyAt = 0;
+      let lastBatchNotifyAt = 0;
+      let lastBatchWritten = 0;
+      let currentPeriodMilestoneEmitted = false;
       let abortedByClear = false;
 
       async function worker() {
         while (nextIdx < targets.length && !abortedByClear) {
           const myIdx = nextIdx++;
           const conv = targets[myIdx];
+          const isCurrentPeriodItem = myIdx < currentPeriodTotal;
           try {
-            const indexed = await indexSingleConversation(conv);
+            const indexed = await indexSingleConversation(conv, { forceRefresh });
             const liveCache = loadGlobalIndexCache();
             if (Number(liveCache.clearEpoch || 0) !== startClearEpoch) {
               abortedByClear = true;
@@ -1166,16 +1353,43 @@ async function syncGlobalUsageData({
             writtenCount++;
           } catch {}
           doneCount++;
+          if (isCurrentPeriodItem) currentPeriodDone++;
           const now = Date.now();
-          if (onProgress && (now - lastNotifyAt > 140 || doneCount === targets.length)) {
+          if (now - lastNotifyAt > 120 || doneCount === targets.length) {
             lastNotifyAt = now;
-            onProgress({ done: doneCount, total: targets.length });
+            emitProgress({ done: doneCount, total: targets.length });
+          }
+          // 渐进流式刷新触发：首批就绪、当前期全部就绪、或每隔 280ms 有新数据写入时立即通知 UI 局部更新
+          const hitCurrentMilestone =
+            !currentPeriodMilestoneEmitted &&
+            currentPeriodTotal > 0 &&
+            currentPeriodDone === currentPeriodTotal &&
+            doneCount < targets.length;
+          const hitEarlyBatch = writtenCount >= 4 && lastBatchWritten === 0;
+          const hitPeriodicBatch =
+            writtenCount > lastBatchWritten && now - lastBatchNotifyAt >= 280;
+          if (
+            !abortedByClear &&
+            writtenCount > lastBatchWritten &&
+            doneCount < targets.length &&
+            (hitCurrentMilestone || hitEarlyBatch || hitPeriodicBatch)
+          ) {
+            if (hitCurrentMilestone) currentPeriodMilestoneEmitted = true;
+            lastBatchNotifyAt = now;
+            lastBatchWritten = writtenCount;
+            emitBatchReady({
+              done: doneCount,
+              total: targets.length,
+              writtenCount,
+              currentPeriodDone,
+              currentPeriodTotal
+            });
           }
         }
       }
 
       const workers = [];
-      for (let w = 0; w < Math.min(CONCURRENCY, targets.length); w++) {
+      for (let w = 0; w < Math.min(effectiveConcurrency, targets.length); w++) {
         workers.push(worker());
       }
       await Promise.all(workers);
@@ -1186,9 +1400,7 @@ async function syncGlobalUsageData({
       if (metaPatchedOnly && Number(loadGlobalIndexCache().clearEpoch || 0) === startClearEpoch) {
         scheduleSaveGlobalIndexCache(false);
       }
-      if (onProgress) {
-        onProgress({ done: 0, total: 0 });
-      }
+      emitProgress({ done: 0, total: 0 });
     }
 
     return {
@@ -1225,6 +1437,7 @@ module.exports = {
   getLatestLiveStepTimestampMs,
   resolveNearestStepTimestamp,
   resolveSyncLookbackBounds,
+  resetIndexerRuntimeCaches,
   discoverAllConversations,
   detectCompactFetchRanges,
   buildQuarterBucketsFromData,

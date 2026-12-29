@@ -58,7 +58,7 @@ function updateSummarySyncBadgeOnly() {
   }
 }
 
-/** 触发跨会话全局索引极速同步（纯粹历史统计，已剥离重复配额请求） */
+/** 触发跨会话全局索引极速同步（支持首批/分批渐进流式刷新，秒开呈现当前窗口数据） */
 async function triggerSummarySync(forceRefresh = false) {
   const summaryState = appState.summaryState;
   const bounds = getActiveRangeBounds();
@@ -69,6 +69,30 @@ async function triggerSummarySync(forceRefresh = false) {
   const refreshBtn = document.querySelector(`#${SUMMARY_MODAL_ID} [data-hs-action="refresh"] svg`);
   if (refreshBtn) refreshBtn.classList.add('agy-hs-spin');
 
+  let lastProgressiveWritten = 0;
+  const scheduleProgressiveRender = (writtenNow) => {
+    if (
+      appState.isDisposed ||
+      !summaryState.open ||
+      summaryState.activeTab !== 'dashboard' ||
+      typeof runtimeHooks.renderSummaryModalContent !== 'function'
+    ) {
+      return;
+    }
+    lastProgressiveWritten = Math.max(lastProgressiveWritten, Number(writtenNow || 0));
+    if (summaryState.progressiveRenderRaf) return;
+    const runRender = () => {
+      summaryState.progressiveRenderRaf = null;
+      if (appState.isDisposed || !summaryState.open || summaryState.activeTab !== 'dashboard') return;
+      runtimeHooks.renderSummaryModalContent({ progressive: true });
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      summaryState.progressiveRenderRaf = requestAnimationFrame(runRender);
+    } else {
+      runRender();
+    }
+  };
+
   try {
     const res = await syncGlobalUsageData({
       rangeStartMs: bounds.startMs,
@@ -78,18 +102,27 @@ async function triggerSummarySync(forceRefresh = false) {
       onProgress: (prog) => {
         summaryState.syncProgress = prog;
         updateSummarySyncBadgeOnly();
+      },
+      onBatchReady: (batchInfo) => {
+        scheduleProgressiveRender(batchInfo?.writtenCount || 0);
       }
     });
+    if (summaryState.progressiveRenderRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(summaryState.progressiveRenderRaf);
+      summaryState.progressiveRenderRaf = null;
+    }
     summaryState.totalDiscovered = res?.totalDiscovered || 0;
     summaryState.lastSyncedAt = Date.now();
-    // 仅当真正同步到了新会话数据或强制刷新时才重绘主体，否则仅更新顶部徽标防闪烁！
+    // 仅当存在尚未渲染的同步结果或强制刷新时才执行最终收尾重绘，避免无变更闪烁
+    const syncedCount = res?.syncedCount || 0;
+    const hasUnrenderedDelta = syncedCount > lastProgressiveWritten || (syncedCount > 0 && lastProgressiveWritten === 0);
     if (
       summaryState.open &&
       summaryState.activeTab === 'dashboard' &&
-      (forceRefresh || (res?.syncedCount || 0) > 0) &&
+      (forceRefresh || hasUnrenderedDelta) &&
       typeof runtimeHooks.renderSummaryModalContent === 'function'
     ) {
-      runtimeHooks.renderSummaryModalContent();
+      runtimeHooks.renderSummaryModalContent({ progressive: !forceRefresh });
     } else {
       updateSummarySyncBadgeOnly();
     }
@@ -147,6 +180,12 @@ function disposeSummaryModalTimers() {
       cancelAnimationFrame(summaryState.openRaf);
     }
     summaryState.openRaf = null;
+  }
+  if (summaryState.progressiveRenderRaf) {
+    if (typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(summaryState.progressiveRenderRaf);
+    }
+    summaryState.progressiveRenderRaf = null;
   }
   summaryState.lastTriggerEl = null;
 }

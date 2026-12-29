@@ -10,11 +10,13 @@ const { callLsRpc } = require('./rpc-client');
 const { isDocumentHidden } = require('./sync-scheduler');
 const {
   extractModelContextLimits,
-  normalizeOfficialQuotaGroups
+  normalizeOfficialQuotaGroups,
+  resolveQuotaViewModel
 } = require('../engines/official-quota');
 const {
   extractAccountInfoFromResponses,
-  observeCurrentAccount
+  observeCurrentAccount,
+  observeQuotaSnapshot
 } = require('../engines/account-usage');
 
 let quotaRefreshThrottleTimer = null;
@@ -96,6 +98,13 @@ function runQuotaPeriodicTick() {
         appState.globalQuotaCache.fetchedAt = latestShared.fetchedAt;
         appState.globalQuotaCache.stale = false;
         appState.globalQuotaCache.error = '';
+        if (latestShared.account?.id) {
+          observeCurrentAccount(latestShared.account, latestShared.fetchedAt || now);
+        }
+        observeQuotaSnapshot(
+          resolveQuotaViewModel(latestShared, { nowMs: latestShared.fetchedAt || now }),
+          latestShared.fetchedAt || now
+        );
         if (!appState.isDisposed && typeof runtimeHooks.onQuotaUpdated === 'function') {
           runtimeHooks.onQuotaUpdated(latestShared);
         }
@@ -261,6 +270,10 @@ async function fetchOfficialQuotaSummary(force = false) {
       globalQuotaCache.error = '';
 
       saveSharedQuotaToStorage(nextData);
+      observeQuotaSnapshot(
+        resolveQuotaViewModel(nextData, { nowMs: fetchedAt }),
+        fetchedAt
+      );
       if (!appState.isDisposed && typeof runtimeHooks.onQuotaUpdated === 'function') {
         runtimeHooks.onQuotaUpdated(nextData);
       }
@@ -381,6 +394,10 @@ function initQuotaSyncService() {
       appState.activeAccountId = shared.account.id;
       appState.activeAccountInfo = shared.account;
       observeCurrentAccount(shared.account, shared.fetchedAt || Date.now());
+      observeQuotaSnapshot(
+        resolveQuotaViewModel(shared, { nowMs: shared.fetchedAt || Date.now() }),
+        shared.fetchedAt || Date.now()
+      );
     }
   }
 

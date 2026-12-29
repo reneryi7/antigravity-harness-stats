@@ -2,7 +2,7 @@
 
 const { POPOVER_ID } = require('../../core/constants');
 const { INSTANCE_ID, appState } = require('../../core/state');
-const { formatResetFullZh } = require('../../core/formatters');
+const { fastParseIsoMs, formatResetFullZh } = require('../../core/formatters');
 const { detectCascadeIdFromUrl } = require('../../services/rpc-client');
 const { triggerSync } = require('../../services/sync-scheduler');
 const { fetchOfficialQuotaSummary } = require('../../services/quota-sync');
@@ -391,11 +391,16 @@ function ensurePopover() {
         if (isOpen && advBody) {
           const vm = resolveQuotaViewModel(appState.globalQuotaCache.data);
           advBody.innerHTML = renderQuotaAdvancedBodyHtml(vm);
-          // 后台静默补齐近 7 天轻量索引，确保高级显示中的 5h 与本周 Token / 缓存率统计完整准确
+          // 后台静默补齐本账号当前周重置周期的轻量索引，确保后台子代理等会话的 Token 消耗完整准确
           const nowMs = Date.now();
           if (nowMs - (appState.summaryState.lastSyncedAt || 0) > 45000) {
+            const weekResetMs = vm?.bucketWeekly?.resetTime ? fastParseIsoMs(vm.bucketWeekly.resetTime) : NaN;
+            const syncStartMs =
+              Number.isFinite(weekResetMs) && weekResetMs > nowMs - 15 * 60000
+                ? Math.min(nowMs - 7 * 86400000, weekResetMs - 7 * 86400000)
+                : nowMs - 7 * 86400000;
             syncGlobalUsageData({
-              rangeStartMs: nowMs - 7 * 86400000,
+              rangeStartMs: syncStartMs,
               rangeEndMs: nowMs,
               forceRefresh: false
             })

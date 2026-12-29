@@ -70,6 +70,7 @@ const appState = {
     trendMetric: 'tokens', // 'tokens' | 'calls' | 'cache'
     trendBucketsCache: [],
     trendUseHourly: true,
+    lastDailySeries: null,
     trendTooltipTimer: null,
     trendTooltipOpen: false,
     trendTooltipAnchorEl: null,
@@ -90,6 +91,7 @@ const appState = {
     closeTimer: null,
     clearCacheTimer: null,
     openRaf: null,
+    progressiveRenderRaf: null,
     lastTriggerEl: null
   }
 };

@@ -666,7 +666,7 @@ function updateHealthCardInPlace() {
   return true;
 }
 
-/** 就地更新热力图底部单日详情检视条（零闪烁） */
+/** 就地更新热力图底部单日详情检视条（优先 O(1) 命中已聚合缓存，零闪烁零重复聚合） */
 function updateHeatmapInspectorInPlace(dayKey) {
   const modal = document.getElementById(SUMMARY_MODAL_ID);
   if (!modal) return;
@@ -677,12 +677,19 @@ function updateHeatmapInspectorInPlace(dayKey) {
   const inspector = document.getElementById('agy-hs-hm-inspector');
   if (!inspector) return;
 
-  const bounds = getActiveRangeBounds();
-  const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(false));
-  const dayObj = (stats.dailySeries || []).find((d) => d.dayKey === dayKey);
+  const summaryState = appState.summaryState;
+  let dayObj = Array.isArray(summaryState.lastDailySeries)
+    ? summaryState.lastDailySeries.find((d) => d.dayKey === dayKey)
+    : null;
+  if (!dayObj) {
+    const bounds = getActiveRangeBounds();
+    const stats = aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(false));
+    summaryState.lastDailySeries = stats.dailySeries || null;
+    dayObj = (stats.dailySeries || []).find((d) => d.dayKey === dayKey);
+  }
   const s = getSettings();
   inspector.innerHTML = renderHeatmapInspectorInnerHtml(dayObj, {
-    drilldown: appState.summaryState.drilldown,
+    drilldown: summaryState.drilldown,
     enableCostEstimate: !!s.enableCostEstimate,
     costRates: s.costRates
   });
@@ -827,6 +834,7 @@ function renderSummaryModalContent(options = {}) {
   const stats = isSettingsTab
     ? null
     : aggregateGlobalStatsForRange(bounds.startMs, bounds.endMs, getSummaryFilterOpts(true));
+  summaryState.lastDailySeries = stats ? stats.dailySeries || null : null;
 
   const presets = [
     { key: '24h', label: '最近 24h' },
@@ -1073,6 +1081,29 @@ function renderSummaryModalContent(options = {}) {
     ? '自定义功能组件显隐、实时配额预警、本地费用估算与运行健康自检 · 修改实时保存生效'
     : `${escapeHtmlAttr(bounds.presetLabel)} · ${escapeHtmlAttr(formatRangeTimeCompact(bounds.startMs))} ~ ${escapeHtmlAttr(formatRangeTimeCompact(bounds.endMs))} · ${stats.activeSessionsCount} 个活跃会话 / ${stats.totalCalls} 次请求`;
 
+  // 渐进式流式更新快路径：看板壳子已就绪时仅原地刷新副标题、筛选条与滚动主体，绝不摧毁头部按钮与焦点
+  if (!isSettingsTab && options?.progressive && !options?.forceFullRebuild) {
+    const existingBody = modal.querySelector('#agy-hs-m-body');
+    const existingSub = modal.querySelector('.agy-hs-m-sub');
+    const existingFilterSlot = modal.querySelector('#agy-hs-m-filter-slot');
+    if (existingBody && existingSub && existingFilterSlot) {
+      existingSub.textContent = `${bounds.presetLabel} · ${formatRangeTimeCompact(bounds.startMs)} ~ ${formatRangeTimeCompact(bounds.endMs)} · ${stats.activeSessionsCount} 个活跃会话 / ${stats.totalCalls} 次请求`;
+      if (existingFilterSlot.innerHTML !== filterBarHtml) {
+        existingFilterSlot.innerHTML = filterBarHtml;
+      }
+      existingBody.innerHTML = bodyInnerHtml;
+      if (prevScrollTop > 0) {
+        existingBody.scrollTop = prevScrollTop;
+      }
+      updateSummarySyncBadgeOnly();
+      const refreshIcon = modal.querySelector('[data-hs-action="refresh"] svg');
+      if (refreshIcon) {
+        refreshIcon.classList.toggle('agy-hs-spin', !!summaryState.syncing);
+      }
+      return;
+    }
+  }
+
   // 统一采用稳定清晰的两行头部布局（图二风格），消除切换时间区间时单/双行跳变，并清除设置页重复按钮
   modal.innerHTML = `
     <header class="agy-hs-m-header">
@@ -1131,7 +1162,7 @@ function renderSummaryModalContent(options = {}) {
       </div>
     </header>
     ${customBarHtml}
-    ${filterBarHtml}
+    <div id="agy-hs-m-filter-slot">${filterBarHtml}</div>
     <div class="agy-hs-m-body" id="agy-hs-m-body">${bodyInnerHtml}</div>
   `;
 
